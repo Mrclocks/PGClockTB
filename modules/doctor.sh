@@ -140,12 +140,18 @@ doctor_panel() {
   fi
   scheme=http
   [[ -n "$(_ssl_env_get "$env" UVICORN_SSL_CERTFILE 2>/dev/null)" ]] && scheme=https
+  # The panel may bind one specific address (UVICORN_HOST), not 127.0.0.1
+  local host=127.0.0.1 ep
+  if ep="$(_ssl_panel_endpoint "$env" 2>/dev/null)"; then
+    host="${ep%% *}"
+  fi
+  [[ "$host" == *:* ]] && host="[${host}]"
   if have_cmd curl; then
-    code="$(curl -sk -o /dev/null --max-time 8 -w '%{http_code}' "${scheme}://127.0.0.1:${port}/" 2>/dev/null || true)"
+    code="$(curl -sk -o /dev/null --max-time 8 -w '%{http_code}' "${scheme}://${host}:${port}/" 2>/dev/null || true)"
     if [[ "$code" =~ ^[1-4][0-9][0-9]$ ]]; then
-      _doc PASS panel "answers on ${scheme}://127.0.0.1:${port} (HTTP ${code})"
+      _doc PASS panel "answers on ${scheme}://${host}:${port} (HTTP ${code})"
     else
-      _doc FAIL panel "no HTTP answer on ${scheme}://127.0.0.1:${port} (${code:-none})"
+      _doc FAIL panel "no HTTP answer on ${scheme}://${host}:${port} (${code:-none})"
     fi
   fi
 }
@@ -251,9 +257,13 @@ doctor_security() {
     fi
   fi
   if have_cmd ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
-    local missing=()
+    local missing=() ufw_out
+    ufw_out="$(ufw status 2>/dev/null)"
     for p in "${listening[@]:-${ports[@]}}"; do
-      ufw status 2>/dev/null | grep -qE "^${p}(/tcp)?[[:space:]]" || missing+=("$p")
+      grep -qE "^${p}(/tcp)?[[:space:]]" <<<"$ufw_out" && continue
+      # Port 22 allowed through the "OpenSSH" application profile
+      [[ "$p" == 22 ]] && grep -qE '^OpenSSH[[:space:]]+(\(v6\)[[:space:]]+)?ALLOW' <<<"$ufw_out" && continue
+      missing+=("$p")
     done
     if ((${#missing[@]})); then
       _doc FAIL security "UFW active but SSH port(s) ${missing[*]} not allowed"
@@ -358,6 +368,7 @@ module_doctor() {
   if printf '%s\n' "$report" >"$out" 2>/dev/null; then
     ui_info "Saved: ${out}${note}"
   fi
+  pgctb_prune_files "$DOCTOR_DIR" 'doctor-*.txt' 30
   (( DOC_FAIL == 0 ))
 }
 

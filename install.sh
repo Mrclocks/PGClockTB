@@ -51,10 +51,12 @@ _pgctb_resolve_ref() {
 
   # Prefer /releases/latest redirect (no api.github.com rate limits)
   local tag loc
-  loc="$(curl -fsSIL --connect-timeout 15 \
+  # Take the redirect that names a tag: a renamed repo adds an extra
+  # repo-level redirect first (…/releases/latest → new name), skip that one.
+  loc="$(curl -fsSIL --connect-timeout 15 --max-time 30 \
     "https://github.com/${PGCTB_REPO}/releases/latest" 2>/dev/null \
     | tr -d '\r' \
-    | awk 'tolower($1)=="location:"{print $2; exit}')"
+    | awk 'tolower($1)=="location:" && $2 ~ /\/releases\/tag\// {print $2; exit}')"
   if [[ -n "$loc" ]]; then
     tag="${loc##*/}"
   fi
@@ -182,6 +184,10 @@ _pgctb_install_persistent() {
   # itself — that used to delete lib/ modules/ data/ before copying them.
   if [[ -d "$PGCTB_INSTALL_DIR" ]] && [[ "$src" -ef "$PGCTB_INSTALL_DIR" ]]; then
     :
+  elif _pgctb_tree_same "$src" "$PGCTB_INSTALL_DIR"; then
+    # Same files already installed: no copy, and <dir>.prev keeps pointing at
+    # the real previous version (a re-copy used to overwrite it every run).
+    :
   else
     _pgctb_atomic_install "$src" || return 1
   fi
@@ -192,6 +198,21 @@ _pgctb_install_persistent() {
   fi
   _pgctb_retire_legacy_install "$src"
   echo "[PGClockTB] Installed to ${PGCTB_INSTALL_DIR} (command: pgclock)" >&2
+}
+
+_pgctb_tree_same() {
+  # 0 when DST already holds exactly the files we would install from SRC
+  local src="$1" dst="$2" f
+  [[ -d "$dst" ]] && _pgctb_have_tree "$dst" || return 1
+  command -v diff >/dev/null 2>&1 || return 1
+  diff -rq "${src}/lib" "${dst}/lib" >/dev/null 2>&1 || return 1
+  diff -rq "${src}/modules" "${dst}/modules" >/dev/null 2>&1 || return 1
+  diff -rq "${src}/data" "${dst}/data" >/dev/null 2>&1 || return 1
+  for f in install.sh VERSION; do
+    [[ -f "${src}/${f}" ]] || continue
+    cmp -s "${src}/${f}" "${dst}/${f}" || return 1
+  done
+  return 0
 }
 
 _pgctb_atomic_install() {
@@ -244,9 +265,22 @@ pgctb_update() {
       ui_error "No previous version kept at ${dir}.prev"
       return 1
     fi
+    if ! bash -n "${dir}.prev/install.sh" 2>/dev/null || ! _pgctb_have_tree "${dir}.prev"; then
+      ui_error "${dir}.prev is incomplete — refusing to roll back onto it"
+      return 1
+    fi
     rm -rf "${dir}.failed"
-    mv "$dir" "${dir}.failed" && mv "${dir}.prev" "$dir" && rm -rf "${dir}.failed" || {
-      ui_error "Rollback failed — check ${dir}*"; return 1; }
+    if ! mv "$dir" "${dir}.failed"; then
+      ui_error "Rollback failed — could not move ${dir} aside (nothing changed)"
+      return 1
+    fi
+    if ! mv "${dir}.prev" "$dir"; then
+      # Never leave the system without an installed tree
+      mv "${dir}.failed" "$dir" 2>/dev/null || true
+      ui_error "Rollback failed — kept the current version (check ${dir}*)"
+      return 1
+    fi
+    rm -rf "${dir}.failed"
     ui_success "Rolled back to $(tr -d '[:space:]' <"${dir}/VERSION" 2>/dev/null || echo 'previous version')"
     return 0
   fi
@@ -302,6 +336,7 @@ pgctb_update() {
     return 1
   fi
   _pgctb_write_launcher "$PGCTB_BIN_LINK"
+  PGCTB_UPDATED=1
   ui_success "Updated to ${ver} (previous kept: sudo pgclock update rollback)"
   return 0
 }
@@ -446,11 +481,8 @@ _pgctb_bootstrap() {
     candidate="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     if _pgctb_have_tree "$candidate"; then
       PGCTB_ROOT="$candidate"
-      # If this is the persistent install invoked via `pgclock`, use it as-is.
-      # If it's a newer checkout, refresh /opt.
-      if [[ "$candidate" != "$PGCTB_INSTALL_DIR" ]]; then
-        _pgctb_install_persistent "$candidate" 2>/dev/null || true
-      fi
+      # A checkout refreshes /opt from main() — only for runs that change the
+      # system (never for --dry-run, status, doctor, alert checks or --help).
       return 0
     fi
   fi
@@ -782,6 +814,11 @@ main() {
   if ! is_dry_run && _pgctb_mode_mutates; then
     mutating=1
   fi
+  if (( mutating )); then
+    pgctb_prune_files "$PGCTB_LOG_DIR" 'run-*.log' "${PGCTB_KEEP_LOGS:-60}"
+  else
+    pgctb_use_shared_log
+  fi
   # One-time move of MrClock ToolBox (< 0.4.0) state/log/backup dirs
   if (( mutating )) && declare -F pgctb_migrate_legacy_dirs >/dev/null 2>&1; then
     pgctb_migrate_legacy_dirs || ui_warn "Could not fully migrate legacy /var/*/securebox dirs (see log)"
@@ -809,6 +846,10 @@ main() {
     # Auto-heal outbound abuse blocks from older betas so re-runs / updates work
     if declare -F _abuse_repair_outbound >/dev/null 2>&1; then
       _abuse_repair_outbound
+    fi
+    # An interrupted system update must not leave Docker on hold forever
+    if declare -F _update_release_held >/dev/null 2>&1; then
+      _update_release_held
     fi
     # Auto-heal ANY artifacts that can steal DHCP/gateway
     if declare -F heal_network_safety >/dev/null 2>&1; then

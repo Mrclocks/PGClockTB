@@ -32,13 +32,21 @@ module_update() {
   local -a held=()
   if [[ "${PGCTB_ANSWERS[update_docker]:-yes}" == "no" ]]; then
     mapfile -t held < <(_update_hold_docker)
-    ((${#held[@]})) && ui_info "Holding during upgrade: ${held[*]}"
+    if ((${#held[@]})); then
+      ui_info "Holding during upgrade: ${held[*]}"
+      # Remembered on disk: an interrupted run is undone by the next run
+      printf '%s\n' "${held[@]}" >"${PGCTB_STATE_DIR}/docker_held"
+    fi
   fi
 
   local rc=0
+  # Ctrl-C / kill during the upgrade must not leave Docker held forever
+  trap '_update_release_held; trap - INT TERM; kill -s INT $$' INT
+  trap '_update_release_held; trap - INT TERM; kill -s TERM $$' TERM
   retry_cmd 2 5 apt-get -y -o Dpkg::Options::="--force-confdef" \
       -o Dpkg::Options::="--force-confold" "$verb" || rc=$?
-  _update_unhold "${held[@]}"
+  trap - INT TERM
+  _update_release_held
   if (( rc != 0 )); then
     module_fail "update" "${verb} failed"
     confirm_continue_on_error "update" "${verb} failed" || return 1
@@ -68,6 +76,16 @@ _update_hold_docker() {
     grep -qx "$p" <<<"$holds" && continue
     apt-mark hold "$p" >/dev/null 2>&1 && printf '%s\n' "$p"
   done
+}
+
+_update_release_held() {
+  # Unhold what an earlier/current run of ours put on hold (never other holds)
+  local f="${PGCTB_STATE_DIR}/docker_held"
+  local -a pkgs=()
+  [[ -f "$f" ]] || return 0
+  mapfile -t pkgs < <(grep -E '^[a-z0-9.+-]+$' "$f" 2>/dev/null)
+  _update_unhold "${pkgs[@]}"
+  rm -f "$f"
 }
 
 _update_unhold() {

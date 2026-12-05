@@ -176,3 +176,44 @@ release_assets() {
   release_assets "${T}/rel" "$rel"
   _pgctb_verify_release_assets "${T}/rel/PGClockTB-v1.1.0.tar.gz" v1.1.0 "${T}/rel"
 }
+
+@test "docker hold left by an interrupted run is released (only our own holds)" {
+  # shellcheck disable=SC1091
+  source "$REPO_ROOT/modules/update.sh"
+  apt-mark() { echo "apt-mark $*" >>"${BATS_TEST_TMPDIR}/apt.log"; }
+  printf 'docker-ce\ncontainerd.io\n' >"${PGCTB_STATE_DIR}/docker_held"
+  _update_release_held
+  grep -qx 'apt-mark unhold docker-ce containerd.io' "${BATS_TEST_TMPDIR}/apt.log"
+  [ ! -f "${PGCTB_STATE_DIR}/docker_held" ]
+  # nothing recorded → nothing touched
+  : >"${BATS_TEST_TMPDIR}/apt.log"
+  _update_release_held
+  [ ! -s "${BATS_TEST_TMPDIR}/apt.log" ]
+}
+
+@test "re-installing identical files keeps <dir>.prev pointing at the real previous version" {
+  make_tree "${T}/v1" 1.0.0
+  make_tree "${T}/v2" 1.1.0
+  _pgctb_install_persistent "${T}/v1"
+  _pgctb_install_persistent "${T}/v2"
+  [ "$(tr -d '[:space:]' <"${PGCTB_INSTALL_DIR}.prev/VERSION")" = 1.0.0 ]
+  # same checkout run again (every `sudo ./install.sh` from a clone)
+  _pgctb_install_persistent "${T}/v2"
+  _pgctb_install_persistent "${T}/v2"
+  [ "$(installed_version)" = 1.1.0 ]
+  [ "$(tr -d '[:space:]' <"${PGCTB_INSTALL_DIR}.prev/VERSION")" = 1.0.0 ]
+}
+
+@test "rollback refuses an incomplete .prev and never leaves the install dir missing" {
+  make_tree "${T}/v1" 1.0.0
+  _pgctb_install_persistent "${T}/v1"
+  mkdir -p "${PGCTB_INSTALL_DIR}.prev"          # broken leftover
+  run pgctb_update rollback
+  [ "$status" -ne 0 ]
+  [ "$(installed_version)" = 1.0.0 ]
+}
+
+@test "bootstrap from a checkout never installs to /opt by itself (dry-run / read-only safe)" {
+  ! sed -n '/^_pgctb_bootstrap() {/,/^}/p' "${REPO_ROOT}/install.sh" \
+    | sed -n '1,/One-liner/p' | grep -q '_pgctb_install_persistent'
+}

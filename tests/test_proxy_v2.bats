@@ -101,6 +101,7 @@ stub_setup_world() {
   _proxy_ensure_certs_for_domains() { :; }
   _proxy_port_owner() { :; }
   _proxy_haproxy_validate_and_start() { echo started >>"${T}/hp.log"; }
+  _proxy_cfg_valid() { :; }
   _ssl_restart_compose() { echo restart >>"${T}/panel.log"; }
   systemctl() { echo "systemctl $*" >>"${T}/hp.log"; [[ "$1" != is-active ]]; }
   PROXY_PANEL_DOMAIN=panel.example.com
@@ -161,4 +162,38 @@ stub_setup_world() {
   _ssl_haproxy_acme_port() { return 1; }
   _ssl_method_args
   [[ "${SSL_METHOD_ARGS[*]}" == *"--pre-hook"* ]]
+}
+
+@test "setup: panel on 443 is moved to local HTTP BEFORE HAProxy binds 443" {
+  stub_setup_world
+  _proxy_verify_through() { return 0; }
+  _ssl_acme_switch_http() { :; }
+  _ssl_restart_compose() { echo panel-restart >>"${T}/order.log"; }
+  _proxy_haproxy_validate_and_start() {
+    # HAProxy can only bind 443 once the panel no longer listens there
+    grep -q '^UVICORN_PORT = 8000' "${PROXY_PANEL_APP_DIR}/.env" || return 1
+    echo haproxy-start >>"${T}/order.log"
+  }
+  _proxy_setup_panel
+  [ "$(paste -sd' ' "${T}/order.log")" = "panel-restart haproxy-start" ]
+}
+
+@test "setup: invalid HAProxy config changes nothing and never restarts the panel" {
+  stub_setup_world
+  _proxy_cfg_valid() { return 1; }
+  run _proxy_setup_panel
+  [ "$status" -ne 0 ]
+  cmp "$PROXY_HAPROXY_CFG" "${T}/cfg.orig"
+  cmp "${PROXY_PANEL_APP_DIR}/.env" "${T}/env.orig"
+  [ ! -f "${T}/panel.log" ]
+  ! grep -q started "${T}/hp.log" 2>/dev/null
+}
+
+@test "re-running setup with an unchanged .env does not restart the panel" {
+  stub_setup_world
+  printf 'UVICORN_HOST = "127.0.0.1"\nUVICORN_PORT = 8000\n' >"${PROXY_PANEL_APP_DIR}/.env"
+  _proxy_prepare_panel_for_haproxy 127.0.0.1 8000
+  rm -f "${T}/panel.log"
+  _proxy_prepare_panel_for_haproxy 127.0.0.1 8000
+  [ ! -f "${T}/panel.log" ]
 }

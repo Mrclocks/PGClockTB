@@ -183,7 +183,16 @@ tools_menu_loop() {
     case "$choice" in
       1) ui_clear; questionnaire_restore_only && run_single restore && run_single report; ui_pause ;;
       2) alerts_menu_loop ;;
-      3) ui_clear; pgctb_update apply || true; ui_pause ;;
+      3)
+        ui_clear
+        pgctb_update apply || true
+        if [[ "${PGCTB_UPDATED:-0}" == 1 ]]; then
+          # This process still runs the old code: start fresh with the new one
+          ui_info "Run 'sudo pgclock' again to use the new version."
+          exit 0
+        fi
+        ui_pause
+        ;;
       4)
         ui_clear
         ui_warn "The full wizard can include 🔴 SSH / UFW / abuse changes — each is asked explicitly."

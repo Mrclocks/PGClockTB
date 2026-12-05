@@ -26,6 +26,44 @@ Telegram alerts (0.10).
   and never copy a tree onto itself
 - A `.asc` signature was reported "OK" when made by any key in root's keyring
 
+### Fixed during 1.0.0 review
+- **HAProxy setup failed when the panel listened on 443/80**: HAProxy was
+  started before the panel moved to local HTTP, so it could not bind the port
+  and the setup rolled back. The panel is now moved first; the config is
+  validated before anything restarts; rollback stops HAProxy before the panel
+  takes its port back
+- HAProxy verify window raised to ~90 s (panel containers can take >40 s to
+  start — a working setup was rolled back)
+- HAProxy **node mode** had no rollback: a failed start left HAProxy down.
+  Port preflight + previous config restored on failure
+- Re-running HAProxy setup with unchanged values no longer restarts the panel
+- **SSL: a deploy-hook problem during `--issue` triggered a second (RSA)
+  certificate request** and burned Let's Encrypt rate limits. `--issue` no
+  longer runs the deploy hook; validation failures are not retried with RSA
+- SSL renewals no longer restart the panel when HAProxy terminates TLS
+  (no user outage every ~60 days)
+- **Abuse block (iptables fallback)**: the chain had been renamed to
+  `PGCTB_ABUSE`, so rules created by earlier versions (`SECUREBOX_ABUSE`)
+  could no longer be found or removed. The original name is kept (like the
+  nft table `securebox`); removal clears both names
+- Running from a checkout installed to `/opt` even for `--dry-run`, `status`,
+  `doctor` and `--help`, and copied the tree twice per run, overwriting
+  `<dir>.prev` (update rollback target). Install now happens once, only for
+  runs that change the system, and is skipped when the files are identical
+- `update rollback` could leave no installed tree if the second rename
+  failed; it now refuses an incomplete `.prev` and restores on failure
+- Updating from the menu kept running the old code — the menu now exits and
+  asks to start `pgclock` again
+- Latest-release lookup picked the repo-rename redirect instead of the tag
+  (breaks after renaming the repo to PGClockTB)
+- The 15-minute alert timer created a new log file on every run (~35,000 a
+  year). Read-only runs share one capped `readonly.log`; old run logs (60)
+  and doctor reports (30) are pruned
+- An interrupted system update could leave Docker packages on hold forever;
+  holds are recorded and released by the next run (and on Ctrl-C)
+- Doctor: panel check uses `UVICORN_HOST`; UFW "OpenSSH" profile counts as
+  SSH allowed
+
 
 ## 0.10.0 — 2026-11-17
 

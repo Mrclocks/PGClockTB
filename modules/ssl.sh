@@ -529,11 +529,27 @@ case "$ROLE" in
   both) deploy_panel; deploy_haproxy; deploy_node ;;
   *) deploy_panel; deploy_haproxy ;;
 esac
+panel_serves_tls() {
+  # The panel only needs a restart when uvicorn itself serves TLS. Behind
+  # HAProxy (UVICORN_SSL_* commented) a restart is a needless user outage.
+  local env="/opt/pasarguard/.env"
+  [[ -f "$env" ]] || return 0
+  grep -qE '^[[:space:]]*UVICORN_SSL_CERTFILE[[:space:]]*=' "$env"
+}
+
+reload_panel() {
+  if panel_serves_tls; then
+    reload_compose /opt/pasarguard
+  elif (( CHANGED )); then
+    echo "[ssl-deploy] panel serves plain HTTP behind a proxy — no restart needed"
+  fi
+}
+
 case "$ROLE" in
   none) ;;
   node) reload_compose /opt/pg-node ;;
-  both) reload_compose /opt/pasarguard; reload_compose /opt/pg-node ;;
-  *) reload_compose /opt/pasarguard ;;
+  both) reload_panel; reload_compose /opt/pg-node ;;
+  *) reload_panel ;;
 esac
 
 if (( FAIL )); then
@@ -862,18 +878,32 @@ _ssl_issue_cert() {
       _ssl_staging_test "${domains[@]}" || return 1
     fi
     ui_info "Requesting certificate for: ${domains[*]} (method: ${SSL_METHOD:-http})"
-    if PGCTB_SSL_STATE_DIR="$SSL_STATE_DIR" \
-        "$SSL_ACME_BIN" --issue --force --server letsencrypt "${d_args[@]}" \
-        --keylength ec-256 "${SSL_METHOD_ARGS[@]}" \
-        --reloadcmd "$SSL_DEPLOY_HOOK"; then
+    # No --reloadcmd here: acme.sh would run the deploy hook inside --issue and
+    # report a deploy problem as an issuance failure — which used to trigger a
+    # second (RSA) request and burn Let's Encrypt rate limits. Deploy and the
+    # renewal reload hook are set up by --install-cert below.
+    local issue_rc=0
+    PGCTB_SSL_STATE_DIR="$SSL_STATE_DIR" \
+      "$SSL_ACME_BIN" --issue --force --server letsencrypt "${d_args[@]}" \
+      --keylength ec-256 "${SSL_METHOD_ARGS[@]}" || issue_rc=$?
+    if (( issue_rc == 0 )); then
       SSL_KEY_TYPE=ecc
+    elif _ssl_acme_validation_failed "$primary"; then
+      # DNS / port 80 / token problem: RSA would fail the same way and only
+      # use up the failed-validation limit (5 per hour).
+      if [[ "${SSL_METHOD:-http}" == "dns_cf" ]]; then
+        ui_error "Domain validation failed. Check the Cloudflare API token (Zone:DNS:Edit) and zone."
+      else
+        ui_error "Domain validation failed. Check DNS A/AAAA records point here and port 80 is reachable."
+      fi
+      _ssl_report_post_hook || true
+      return 1
     else
       # Retry RSA if ECC fails on older stacks
       ui_warn "ECC issue failed — retrying with RSA 2048"
       if ! PGCTB_SSL_STATE_DIR="$SSL_STATE_DIR" \
           "$SSL_ACME_BIN" --issue --force --server letsencrypt "${d_args[@]}" \
-          --keylength 2048 "${SSL_METHOD_ARGS[@]}" \
-          --reloadcmd "$SSL_DEPLOY_HOOK"; then
+          --keylength 2048 "${SSL_METHOD_ARGS[@]}"; then
         if [[ "${SSL_METHOD:-http}" == "dns_cf" ]]; then
           ui_error "Certificate issuance failed. Check the Cloudflare API token (Zone:DNS:Edit) and zone."
         else
@@ -921,6 +951,14 @@ _ssl_issue_cert() {
   fi
   return 0
 }
+_ssl_acme_validation_failed() {
+  # 0 when acme.sh's log shows the last attempt failed domain validation
+  local primary="$1" log="${SSL_ACME_HOME}/acme.sh.log"
+  [[ -f "$log" ]] || return 1
+  tail -n 200 "$log" 2>/dev/null \
+    | grep -qiE "Verify error|Invalid status|urn:ietf:params:acme:error:(dns|connection|unauthorized|incorrectResponse)|Error adding TXT record|invalid domain"
+}
+
 _ssl_report_post_hook() {
   # Returns 1 (and explains) if the ACME post-hook could not restart a proxy
   [[ -f "$SSL_POST_HOOK_FAILED" ]] || return 0

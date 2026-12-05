@@ -3,6 +3,11 @@
 # Applies ONLY when PGCTB_ANSWERS[block_abuse] is explicitly yes.
 # shellcheck shell=bash
 
+# iptables fallback chain. The name stays SECUREBOX_ABUSE on purpose (like the
+# nft table "securebox"): existing installs and saved rules use it. PGCTB_ABUSE
+# was only used by pre-release 1.0 builds and is cleaned up as well.
+ABUSE_IPT_CHAINS=(SECUREBOX_ABUSE PGCTB_ABUSE)
+
 # Resolve at call time (not source time) so PGCTB_DATA cannot go stale.
 _abuse_ranges_minimal() {
   printf '%s\n' "${PGCTB_DATA}/abuse-ranges.txt"
@@ -190,24 +195,24 @@ _abuse_apply_nft() {
 _abuse_apply_iptables() {
   local -a cidrs=("$@")
   local loaded=0 failed=0
-  iptables -N PGCTB_ABUSE 2>/dev/null || iptables -F PGCTB_ABUSE
-  iptables -D INPUT -j PGCTB_ABUSE 2>/dev/null || true
-  iptables -D OUTPUT -j PGCTB_ABUSE 2>/dev/null || true
-  iptables -I INPUT 1 -j PGCTB_ABUSE
+  iptables -N SECUREBOX_ABUSE 2>/dev/null || iptables -F SECUREBOX_ABUSE
+  iptables -D INPUT -j SECUREBOX_ABUSE 2>/dev/null || true
+  iptables -D OUTPUT -j SECUREBOX_ABUSE 2>/dev/null || true
+  iptables -I INPUT 1 -j SECUREBOX_ABUSE
 
   # Allow established/related before drops so outbound replies work
-  iptables -A PGCTB_ABUSE -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
-    || iptables -A PGCTB_ABUSE -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
+  iptables -A SECUREBOX_ABUSE -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
+    || iptables -A SECUREBOX_ABUSE -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
     || true
   # Admin IPs are always accepted first — a blocklist must never lock you out
   local a
   for a in "${ABUSE_ADMIN_IPS[@]}"; do
-    is_ipv4 "$a" && iptables -A PGCTB_ABUSE -s "$a" -j ACCEPT 2>/dev/null
+    is_ipv4 "$a" && iptables -A SECUREBOX_ABUSE -s "$a" -j ACCEPT 2>/dev/null
   done
 
   local c
   for c in "${cidrs[@]}"; do
-    if iptables -A PGCTB_ABUSE -s "$c" -j DROP 2>/dev/null; then
+    if iptables -A SECUREBOX_ABUSE -s "$c" -j DROP 2>/dev/null; then
       loaded=$((loaded + 1))
     else
       failed=$((failed + 1))
@@ -249,10 +254,17 @@ _abuse_remove_all() {
     rm -f /etc/nftables.d/securebox-abuse.nft 2>/dev/null || true
   fi
   if have_cmd iptables; then
-    iptables -D INPUT -j PGCTB_ABUSE 2>/dev/null || true
-    iptables -D OUTPUT -j PGCTB_ABUSE 2>/dev/null || true
-    iptables -F PGCTB_ABUSE 2>/dev/null || true
-    iptables -X PGCTB_ABUSE 2>/dev/null || true
+    local chain i
+    for chain in "${ABUSE_IPT_CHAINS[@]}"; do
+      for ((i = 0; i < 10; i++)); do
+        iptables -D INPUT -j "$chain" 2>/dev/null || break
+      done
+      for ((i = 0; i < 10; i++)); do
+        iptables -D OUTPUT -j "$chain" 2>/dev/null || break
+      done
+      iptables -F "$chain" 2>/dev/null || true
+      iptables -X "$chain" 2>/dev/null || true
+    done
     if have_cmd netfilter-persistent; then
       netfilter-persistent save >/dev/null 2>&1 || true
     elif [[ -d /etc/iptables ]]; then
@@ -265,8 +277,11 @@ _abuse_is_active() {
   if have_cmd nft && nft list table inet securebox >/dev/null 2>&1; then
     return 0
   fi
-  if have_cmd iptables && iptables -L PGCTB_ABUSE -n >/dev/null 2>&1; then
-    return 0
+  local chain
+  if have_cmd iptables; then
+    for chain in "${ABUSE_IPT_CHAINS[@]}"; do
+      iptables -L "$chain" -n >/dev/null 2>&1 && return 0
+    done
   fi
   return 1
 }
@@ -277,7 +292,10 @@ _abuse_repair_outbound() {
     nft flush chain inet securebox output 2>/dev/null || true
   fi
   if have_cmd iptables; then
-    iptables -D OUTPUT -j PGCTB_ABUSE 2>/dev/null || true
+    local chain
+    for chain in "${ABUSE_IPT_CHAINS[@]}"; do
+      iptables -D OUTPUT -j "$chain" 2>/dev/null || true
+    done
   fi
 }
 

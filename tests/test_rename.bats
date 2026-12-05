@@ -118,6 +118,18 @@ setup() {
 @test "release asset name and banner use PGClockTB" {
   grep -q 'PGClockTB-' "$REPO_ROOT/scripts/gen-checksums.sh"
   grep -q 'PGClockTB' "$REPO_ROOT/lib/common.sh"
-  ! grep -rq 'SECUREBOX_' "$REPO_ROOT/lib" "$REPO_ROOT/modules" \
-    --exclude=common.sh
+  # SECUREBOX_ABUSE is the live iptables chain name, kept like nft "securebox"
+  ! grep -r 'SECUREBOX_' "$REPO_ROOT/lib" "$REPO_ROOT/modules" \
+    --exclude=common.sh | grep -v 'SECUREBOX_ABUSE'
+}
+
+@test "abuse: iptables chain keeps its pre-1.0 name; removal also clears the pre-release name" {
+  # shellcheck disable=SC1091
+  source "$REPO_ROOT/modules/abuse.sh"
+  grep -q 'iptables -N SECUREBOX_ABUSE' "$REPO_ROOT/modules/abuse.sh"
+  have_cmd() { [[ "$1" == iptables ]]; }
+  iptables() { echo "iptables $*" >>"${BATS_TEST_TMPDIR}/ipt.log"; [[ "$1" != -D ]]; }
+  _abuse_remove_all
+  grep -q -- '-X SECUREBOX_ABUSE' "${BATS_TEST_TMPDIR}/ipt.log"
+  grep -q -- '-X PGCTB_ABUSE' "${BATS_TEST_TMPDIR}/ipt.log"
 }

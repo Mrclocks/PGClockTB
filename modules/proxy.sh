@@ -11,7 +11,7 @@ PROXY_HAPROXY_CFG_BAK="${PROXY_HAPROXY_CFG_BAK:-${PROXY_STATE_DIR}/haproxy.cfg.p
 PROXY_BIND_IPV6="${PROXY_BIND_IPV6:-auto}"  # auto | yes | no
 PROXY_PANEL_APP_DIR="${PROXY_PANEL_APP_DIR:-${SSL_PANEL_APP_DIR:-/opt/pasarguard}}"
 PROXY_PANEL_ENV_SNAPSHOT="${PROXY_PANEL_ENV_SNAPSHOT:-${PROXY_STATE_DIR}/panel.env.pre-haproxy}"
-PROXY_VERIFY_TRIES="${PROXY_VERIFY_TRIES:-20}"
+PROXY_VERIFY_TRIES="${PROXY_VERIFY_TRIES:-45}"  # ×2s: panel containers can take >40s to start
 PROXY_HAPROXY_CFG_LAST="${PROXY_HAPROXY_CFG_LAST:-${PROXY_STATE_DIR}/haproxy.cfg.last}"
 
 # --- helpers ---------------------------------------------------------------
@@ -264,13 +264,20 @@ _proxy_prepare_panel_for_haproxy() {
     fi
   fi
 
-  local k
+  local k before after
+  before="$(cksum <"$envf" 2>/dev/null)"
   for k in UVICORN_SSL_CERTFILE UVICORN_SSL_KEYFILE UVICORN_SSL_CA_TYPE UVICORN_UDS; do
     _ssl_env_comment_key "$envf" "$k"
   done
   _ssl_env_upsert "$envf" "UVICORN_HOST" "$backend_host" spaced
   _ssl_env_upsert "$envf" "UVICORN_PORT" "$backend_port" bare
+  after="$(cksum <"$envf" 2>/dev/null)"
   ui_success "Panel .env prepared for HAProxy (local HTTP ${backend_host}:${backend_port}, SSL keys commented)"
+  # Re-running setup with the same values must not cause a panel outage
+  if [[ "$before" == "$after" ]]; then
+    ui_info "Panel .env unchanged — panel not restarted"
+    return 0
+  fi
   _ssl_restart_compose "$PROXY_PANEL_APP_DIR" "PasarGuard panel"
 }
 
@@ -535,6 +542,14 @@ backend reality
 EOF
 }
 
+_proxy_cfg_valid() {
+  # haproxy -c on the written config (errors shown to the operator)
+  have_cmd haproxy || return 0
+  haproxy -c -q -f "$PROXY_HAPROXY_CFG" >/dev/null 2>&1 && return 0
+  haproxy -c -f "$PROXY_HAPROXY_CFG" 2>&1 | tail -n 15 >&2 || true
+  return 1
+}
+
 _proxy_haproxy_validate_and_start() {
   if ! haproxy -c -f "$PROXY_HAPROXY_CFG"; then
     ui_error "HAProxy config invalid — see above. Running service was not touched."
@@ -648,11 +663,19 @@ _proxy_setup_panel() {
   _proxy_write_haproxy_panel_cfg \
     "$panel_domain" "$sub_domain" "$backend_host" "$backend_port" \
     "$listen_https" "$listen_http" "$extra_ports" "$extra_plain"
+  # Validate first: an invalid config must not cost a panel restart
+  if ! _proxy_cfg_valid; then
+    ui_error "HAProxy config invalid — nothing was changed"
+    _proxy_rollback_panel "$was_active" norestart
+    return 1
+  fi
+  # Move the panel to local HTTP FIRST: when it still listens on 443/80,
+  # HAProxy could not bind those ports and would fail to start.
+  _proxy_prepare_panel_for_haproxy "$backend_host" "$backend_port"
   if ! _proxy_haproxy_validate_and_start; then
     _proxy_rollback_panel "$was_active"
     return 1
   fi
-  _proxy_prepare_panel_for_haproxy "$backend_host" "$backend_port"
 
   PROXY_ENGINE=haproxy
   PROXY_MODE=panel
@@ -691,14 +714,22 @@ _proxy_setup_panel() {
 }
 
 _proxy_rollback_panel() {
-  local was_active="${1:-0}"
+  # _proxy_rollback_panel WAS_ACTIVE [norestart] — restore cfg + .env + state
+  local was_active="${1:-0}" mode="${2:-}" env_changed=1
+  local envf="${PROXY_PANEL_APP_DIR}/.env" before=""
+  [[ -f "$envf" ]] && before="$(cksum <"$envf")"
   [[ -n "$PGCTB_TXN" ]] && safety_txn_rollback
-  if (( was_active )); then
-    systemctl restart haproxy >/dev/null 2>&1 || ui_warn "Restart haproxy manually"
-  else
+  [[ -f "$envf" && "$before" == "$(cksum <"$envf")" ]] && env_changed=0
+  if [[ "$mode" != norestart ]]; then
+    # Stop HAProxy first so a panel that goes back to 443/80 can bind them
     systemctl stop haproxy >/dev/null 2>&1 || true
   fi
-  _ssl_restart_compose "$PROXY_PANEL_APP_DIR" "PasarGuard panel"
+  if (( env_changed )); then
+    _ssl_restart_compose "$PROXY_PANEL_APP_DIR" "PasarGuard panel"
+  fi
+  if [[ "$mode" != norestart ]] && (( was_active )); then
+    systemctl start haproxy >/dev/null 2>&1 || ui_warn "Start haproxy manually: systemctl start haproxy"
+  fi
   ui_warn "Previous HAProxy config and panel .env restored"
 }
 
@@ -751,6 +782,15 @@ proxy_setup_haproxy() {
     ui_warn "Invalid host:port."
   done
 
+  local hp
+  for hp in "$reality_backend" "$fallback_backend"; do
+    if [[ "${hp##*:}" == "$listen_https" ]] && [[ "${hp%:*}" =~ ^(127\.|localhost|::1) ]]; then
+      ui_error "Backend ${hp} uses the HAProxy listen port ${listen_https} — pick another port."
+      return 1
+    fi
+  done
+  _proxy_check_port_conflicts "" "$listen_https" || return 1
+
   if ! ui_confirm "Install HAProxy node TCP mode on :${listen_https}?" "Y"; then
     ui_warn "Cancelled."
     return 0
@@ -758,9 +798,22 @@ proxy_setup_haproxy() {
   _proxy_warn_conflicts
   if ! _proxy_install_haproxy; then return 1; fi
 
+  local was_active=0
+  systemctl is-active --quiet haproxy 2>/dev/null && was_active=1
+  safety_txn_begin "haproxy-node" "$PROXY_HAPROXY_CFG" "$PROXY_CONFIG_FILE" || return 1
   _proxy_write_haproxy_node_cfg "$listen_https" "$reality_sni" "$reality_backend" "$fallback_backend"
 
-  if ! _proxy_haproxy_validate_and_start; then return 1; fi
+  if ! _proxy_haproxy_validate_and_start; then
+    # Never leave HAProxy down: put the previous config back
+    [[ -n "$PGCTB_TXN" ]] && safety_txn_rollback
+    if (( was_active )); then
+      systemctl restart haproxy >/dev/null 2>&1 || ui_warn "Restart haproxy manually"
+    else
+      systemctl stop haproxy >/dev/null 2>&1 || true
+    fi
+    ui_warn "Previous HAProxy config restored"
+    return 1
+  fi
 
   PROXY_ENGINE=haproxy
   PROXY_MODE=node
@@ -769,6 +822,7 @@ proxy_setup_haproxy() {
   PROXY_REALITY_BACKEND="$reality_backend"
   PROXY_FALLBACK_BACKEND="$fallback_backend"
   _proxy_save_config
+  safety_txn_commit
 
   ui_success "HAProxy node mode ready on :${listen_https}"
   ui_box_start "Node inbound tips"

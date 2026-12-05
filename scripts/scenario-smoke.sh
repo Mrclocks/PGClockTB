@@ -170,7 +170,7 @@ else
   if nft list chain inet securebox input 2>/dev/null | grep -qi 'established,related'; then
     echo "PASS: nft has established,related accept (dig blocked by environment)"
     pass=$((pass + 1))
-  elif iptables -L PGCTB_ABUSE -n -v 2>/dev/null | grep -qiE 'RELATED|ESTABLISHED'; then
+  elif iptables -L SECUREBOX_ABUSE -n -v 2>/dev/null | grep -qiE 'RELATED|ESTABLISHED'; then
     echo "PASS: iptables has ESTABLISHED,RELATED accept"
     pass=$((pass + 1))
   else

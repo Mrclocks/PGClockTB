@@ -282,3 +282,20 @@ EOF
   [ "$same" -eq 0 ]
   [ "$other" -eq 1 ]
 }
+
+@test "issue: validation failure is not retried with RSA; --issue never runs the deploy hook" {
+  acme_stub
+  _ssl_existing_cert_ok() { return 1; }
+  _ssl_preflight_issue() { return 0; }
+  have_tty() { return 1; }
+  # acme.sh fails --issue and logs a validation error
+  printf '#!/usr/bin/env bash\necho "$*" >>"%s/acme.log"\n[[ "$*" == *--issue* ]] && { echo "Verify error:Invalid response" >>"%s/acme.sh.log"; exit 1; }\nexit 0\n' \
+    "$T" "$SSL_ACME_HOME" >"$SSL_ACME_BIN"
+  chmod +x "$SSL_ACME_BIN"
+  SSL_METHOD=http
+  run _ssl_issue_cert panel example.com example.com
+  [ "$status" -ne 0 ]
+  [ "$(grep -c -- '--issue' "${T}/acme.log")" -eq 1 ]
+  ! grep -q -- '--keylength 2048' "${T}/acme.log"
+  ! grep -- '--issue' "${T}/acme.log" | grep -q -- '--reloadcmd'
+}

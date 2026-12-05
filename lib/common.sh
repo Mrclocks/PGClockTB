@@ -44,6 +44,30 @@ log() {
   printf '[%s] [%s] %s\n' "$ts" "$level" "$msg" >>"$PGCTB_LOG" 2>/dev/null || true
 }
 
+# Read-only runs (status, doctor, the 15-minute alert timer…) share one capped
+# log instead of creating a new run-*.log file every time.
+pgctb_use_shared_log() {
+  local f="${PGCTB_LOG_DIR}/readonly.log" max="${PGCTB_SHARED_LOG_MAX:-1048576}" size
+  size="$(stat -c %s "$f" 2>/dev/null || echo 0)"
+  if is_uint "$size" && (( size > max )); then
+    tail -c $((max / 2)) "$f" >"${f}.tmp" 2>/dev/null && mv -f "${f}.tmp" "$f"
+  fi
+  PGCTB_LOG="$f"
+  export PGCTB_LOG
+}
+
+# Keep the newest N files matching DIR/GLOB (logs, doctor reports)
+pgctb_prune_files() {
+  local dir="$1" glob="$2" keep="${3:-50}" i=0 f
+  [[ -d "$dir" ]] || return 0
+  while IFS= read -r f; do
+    i=$((i + 1))
+    (( i > keep )) && rm -f -- "$f"
+  done < <(find "$dir" -maxdepth 1 -type f -name "$glob" -printf '%T@ %p\n' 2>/dev/null \
+    | sort -rn | cut -d' ' -f2-)
+  return 0
+}
+
 require_root() {
   if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
     echo "PGClockTB must be run as root. Try: sudo pgclock" >&2

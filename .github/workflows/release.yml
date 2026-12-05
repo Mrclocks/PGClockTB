@@ -1,0 +1,160 @@
+# Automatic release: tests → build assets → checksums (→ optional signature)
+# → GitHub Release. Nothing is published unless every step passes.
+#
+# Start it either way:
+#   - Actions → Release → Run workflow → version (e.g. 1.0.1)   [creates the tag]
+#   - or push/create a tag v<version> on main
+# The version must equal the VERSION file and have a "## <version>" section in
+# CHANGELOG.md (its text becomes the release notes).
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release — must match VERSION on main (e.g. 1.0.1)"
+        required: true
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Manual run releases main; a tag push releases that tag
+          ref: ${{ github.event_name == 'push' && github.ref || 'main' }}
+
+      - name: Check version, changelog and tag
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          file_ver="$(tr -d '[:space:]' < VERSION)"
+          if [ "$EVENT" = push ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            v="$(printf '%s' "$INPUT_VERSION" | tr -d '[:space:]')"
+            tag="v${v#v}"
+          fi
+          ver="${tag#v}"
+          if ! printf '%s' "$ver" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Invalid version '${ver}' (expected X.Y.Z)"; exit 1
+          fi
+          if [ "$ver" != "$file_ver" ]; then
+            echo "::error::VERSION file says ${file_ver}, release asked for ${ver}"; exit 1
+          fi
+          if ! grep -q "^## ${ver} " CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## ${ver} ' section"; exit 1
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release ${tag} already exists"; exit 1
+          fi
+          if [ "$EVENT" != push ] && git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "::error::Tag ${tag} already exists — run the workflow from that tag instead"; exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "ver=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Install test tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck bats
+
+      - name: shellcheck
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find lib modules -type f -name '*.sh' | sort)
+          files+=(install.sh scripts/gen-checksums.sh scripts/pin-release-key.sh)
+          shellcheck -x -S warning "${files[@]}"
+
+      - name: bats
+        run: bats -r tests
+
+      - name: Build assets + SHA256SUMS
+        env:
+          RELEASE_TAG: ${{ steps.v.outputs.tag }}
+        run: bash scripts/gen-checksums.sh
+
+      - name: Sign SHA256SUMS (only when a release key secret is set)
+        env:
+          RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_GPG_PRIVATE_KEY:-}" ]; then
+            echo "No RELEASE_GPG_PRIVATE_KEY secret — checksum-only release"
+            exit 0
+          fi
+          export GNUPGHOME="$(mktemp -d)"
+          printf '%s\n' "$RELEASE_GPG_PRIVATE_KEY" | gpg --batch --import
+          gpg --batch --yes --pinentry-mode loopback --passphrase "${RELEASE_GPG_PASSPHRASE:-}" \
+            --detach-sign -a -o dist/SHA256SUMS.asc dist/SHA256SUMS
+          rm -rf "$GNUPGHOME"
+
+      - name: Verify assets with the installer itself
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Same check a server runs (checksum + pinned signature when pinned)
+          bash -c 'PGCTB_INSTALL_LIB_ONLY=1 source install.sh
+            _pgctb_verify_release_assets "dist/PGClockTB-${TAG}.tar.gz" "$TAG" dist'
+          x="$(mktemp -d)"
+          tar -xzf "dist/PGClockTB-${TAG}.tar.gz" -C "$x"
+          [ "$(tr -d '[:space:]' < "${x}/PGClockTB-${TAG}/VERSION")" = "${TAG#v}" ]
+          bash "${x}/PGClockTB-${TAG}/install.sh" --help >/dev/null
+
+      - name: Release notes from CHANGELOG
+        env:
+          VER: ${{ steps.v.outputs.ver }}
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          set -euo pipefail
+          awk -v v="$VER" '$0 ~ "^## "v" " {f=1; next} /^## / {if (f) exit} f' CHANGELOG.md > notes.md
+          sum="$(awk -v a="PGClockTB-${TAG}.tar.gz" '$2==a {print $1}' dist/SHA256SUMS)"
+          sig="Checksum-verified release (signing key not pinned yet)."
+          [ -f dist/SHA256SUMS.asc ] && sig="SHA256SUMS is signed (SHA256SUMS.asc)."
+          cat >> notes.md <<EOF
+
+          ## Install / upgrade
+          \`\`\`bash
+          curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.sh | sudo bash
+          # or, on an installed server:
+          sudo pgclock update --yes
+          \`\`\`
+
+          | Asset | SHA-256 |
+          |---|---|
+          | \`PGClockTB-${TAG}.tar.gz\` | \`${sum}\` |
+
+          ${sig}
+          EOF
+          cat notes.md
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.v.outputs.tag }}
+          VER: ${{ steps.v.outputs.ver }}
+        run: |
+          set -euo pipefail
+          assets=(dist/install.sh "dist/PGClockTB-${TAG}.tar.gz" dist/SHA256SUMS)
+          [ -f dist/SHA256SUMS.asc ] && assets+=(dist/SHA256SUMS.asc)
+          # Draft first, upload everything, then publish: "latest" never points
+          # at a release with missing assets.
+          gh release create "$TAG" "${assets[@]}" --draft \
+            --target "$GITHUB_SHA" --title "PGClockTB ${VER}" --notes-file notes.md
+          gh release edit "$TAG" --draft=false --latest
+          echo "Published https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"

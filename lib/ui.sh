@@ -131,45 +131,36 @@ ui_kv() {
 }
 
 ui_read() {
-  # Always prefer /dev/tty so line editing works after clear / under sudo / curl|bash.
-  # Use bash readline (-e) when available so Backspace/Clear/retype behave correctly.
-  local __dest="$1"
-  local __line=""
-  # Heal terminal state (garbled echo after some clears / remote clients)
-  if [[ -e /dev/tty ]]; then
+  # ui_read VAR — read one line from the operator. Returns 1 on EOF (Ctrl-D).
+  # Plain read in the terminal's own line mode: the kernel tty driver echoes
+  # what you type and handles Backspace and Ctrl-C the same way on every bash.
+  # No readline (-e): with bash 5.3, `read -e -u FD` on /dev/tty showed no
+  # typed characters and ignored Ctrl-C (menu looked frozen on Ubuntu 26.04).
+  local __dest="$1" __line="" __rc=0
+  if [[ -t 0 ]]; then
+    stty sane 2>/dev/null || true
+    IFS= read -r __line || __rc=1
+  elif { : </dev/tty; } 2>/dev/null; then
+    # curl | bash: stdin is the script pipe — talk to the terminal directly
     stty sane </dev/tty 2>/dev/null || true
-  fi
-
-  local __fd=""
-  # Dynamic fd: never clobber a descriptor the caller may be using (e.g. 3)
-  if [[ -e /dev/tty ]] && { exec {__fd}<>/dev/tty; } 2>/dev/null; then
-    # -e: readline editing; -r: raw backslashes; strip CR afterwards
-    if ! IFS= read -r -e -u "$__fd" __line 2>/dev/null; then
-      # Fallback without -e (busybox / restricted bash)
-      IFS= read -r -u "$__fd" __line || __line=""
-    fi
-    exec {__fd}>&- 2>/dev/null || true
-  elif [[ -t 0 ]]; then
-    if ! IFS= read -r -e __line 2>/dev/null; then
-      IFS= read -r __line || __line=""
-    fi
+    IFS= read -r __line </dev/tty || __rc=1
   else
-    __line=""
+    __rc=1
   fi
   # Drop CR from CRLF / some SSH clients
   __line="${__line//$'\r'/}"
   printf -v "$__dest" '%s' "$__line"
+  return "$__rc"
 }
 
 ui_read_secret() {
   # ui_read_secret VAR PROMPT — no echo, never logged
-  local __dest="$1" __line="" __fd=""
+  local __dest="$1" __line=""
   printf '%s: ' "$2"
-  if [[ -e /dev/tty ]] && { exec {__fd}<>/dev/tty; } 2>/dev/null; then
-    IFS= read -r -s -u "$__fd" __line || __line=""
-    exec {__fd}>&- 2>/dev/null || true
-  elif [[ -t 0 ]]; then
+  if [[ -t 0 ]]; then
     IFS= read -r -s __line || __line=""
+  elif { : </dev/tty; } 2>/dev/null; then
+    IFS= read -r -s __line </dev/tty || __line=""
   fi
   printf '\n'
   __line="${__line//$'\r'/}"
@@ -285,7 +276,7 @@ ui_menu() {
   ui_menu_back_line
   while true; do
     printf '%sSelect%s [0-%d]: ' "$C_ORANGE" "$C_RESET" "${#__items[@]}"
-    ui_read __sel
+    ui_read __sel || __sel=0
     __sel="$(trim "${__sel:-}")"
     case "$__sel" in
       0|b|B|back|Back)

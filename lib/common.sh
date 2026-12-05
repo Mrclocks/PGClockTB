@@ -78,9 +78,8 @@ require_root() {
 # True when we can prompt the operator (TTY or /dev/tty).
 have_tty() {
   [[ -t 0 ]] && return 0
-  { exec 3</dev/tty; } 2>/dev/null || return 1
-  exec 3<&-
-  return 0
+  # Open /dev/tty in a subshell-free probe (never clobbers a caller's fd)
+  { : </dev/tty; } 2>/dev/null
 }
 
 have_cmd() {

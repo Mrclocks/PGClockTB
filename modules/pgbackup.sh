@@ -88,7 +88,7 @@ pgbackup_menu_loop() {
     ui_menu_back_line
     local choice
     printf '%sSelect%s [0-4]: ' "$C_ORANGE" "$C_RESET"
-    ui_read choice
+    ui_read choice || choice=0
     choice="$(trim "${choice:-}")"
     case "$choice" in
       1) ui_clear; pgbackup_install; ui_pause ;;

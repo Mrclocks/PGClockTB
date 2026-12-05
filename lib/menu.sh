@@ -15,7 +15,11 @@ _menu_read() {
   # _menu_read VAR MAX
   local __v="$1" __max="$2" __c
   printf '%sSelect%s [0-%s]: ' "$C_ORANGE" "$C_RESET" "$__max"
-  ui_read __c
+  if ! ui_read __c; then
+    # EOF (Ctrl-D / terminal gone): behave like "0" so menus can never spin
+    printf '\n'
+    __c=0
+  fi
   printf -v "$__v" '%s' "$(trim "${__c:-}")"
 }
 
@@ -28,6 +32,10 @@ _menu_invalid() {
 
 status_menu_loop() {
   local choice
+  if ! have_tty; then
+    ui_error "The menu needs a terminal. Run: sudo pgclock   (or a command: sudo pgclock --help)"
+    exit 1
+  fi
   while true; do
     ui_clear
     ui_banner
@@ -65,6 +73,10 @@ status_menu_loop() {
 
 optimization_menu_loop() {
   local choice
+  if ! have_tty; then
+    ui_error "The menu needs a terminal. Run: sudo pgclock   (or a command: sudo pgclock --help)"
+    exit 1
+  fi
   while true; do
     ui_clear
     ui_banner
@@ -105,6 +117,10 @@ optimization_menu_loop() {
 
 security_menu_loop() {
   local choice
+  if ! have_tty; then
+    ui_error "The menu needs a terminal. Run: sudo pgclock   (or a command: sudo pgclock --help)"
+    exit 1
+  fi
   while true; do
     ui_clear
     ui_banner
@@ -149,6 +165,10 @@ security_menu_loop() {
 
 backup_restore_menu_loop() {
   local choice
+  if ! have_tty; then
+    ui_error "The menu needs a terminal. Run: sudo pgclock   (or a command: sudo pgclock --help)"
+    exit 1
+  fi
   while true; do
     ui_clear
     ui_banner
@@ -170,6 +190,10 @@ backup_restore_menu_loop() {
 
 tools_menu_loop() {
   local choice
+  if ! have_tty; then
+    ui_error "The menu needs a terminal. Run: sudo pgclock   (or a command: sudo pgclock --help)"
+    exit 1
+  fi
   while true; do
     ui_clear
     ui_banner
@@ -211,6 +235,10 @@ tools_menu_loop() {
 
 menu_loop() {
   local choice
+  if ! have_tty; then
+    ui_error "The menu needs a terminal. Run: sudo pgclock   (or a command: sudo pgclock --help)"
+    exit 1
+  fi
   while true; do
     ui_clear
     ui_banner

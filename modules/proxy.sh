@@ -912,7 +912,7 @@ proxy_status_remove_menu() {
     ui_menu_back_line
     local choice
     printf '%sSelect%s [0-2]: ' "$C_ORANGE" "$C_RESET"
-    ui_read choice
+    ui_read choice || choice=0
     choice="$(trim "${choice:-}")"
     case "$choice" in
       1) ui_clear; proxy_status; ui_pause ;;
@@ -935,7 +935,7 @@ proxy_menu_loop() {
     ui_menu_back_line
     local choice
     printf '%sSelect%s [0-2]: ' "$C_ORANGE" "$C_RESET"
-    ui_read choice
+    ui_read choice || choice=0
     choice="$(trim "${choice:-}")"
     case "$choice" in
       1) ui_clear; proxy_setup_haproxy; ui_pause ;;

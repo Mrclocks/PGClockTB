@@ -1712,7 +1712,7 @@ ssl_node_cert_menu() {
     printf '  %s 3)%s Restore the original node certificate (stop deploying to the node)\n' "$C_ORANGE" "$C_RESET"
     ui_menu_back_line
     printf '%sSelect%s [0-3]: ' "$C_ORANGE" "$C_RESET"
-    ui_read choice
+    ui_read choice || choice=0
     case "$(trim "${choice:-}")" in
       1)
         ui_clear
@@ -1769,7 +1769,7 @@ ssl_menu_loop() {
     ui_menu_back_line
     local choice
     printf '%sSelect%s [0-6]: ' "$C_ORANGE" "$C_RESET"
-    ui_read choice
+    ui_read choice || choice=0
     choice="$(trim "${choice:-}")"
     case "$choice" in
       1) ui_clear; ssl_issue_interactive; ui_pause ;;

@@ -283,7 +283,7 @@ alerts_menu_loop() {
     printf '  %s 4)%s Disable alerts (remove timer)\n' "$C_ORANGE" "$C_RESET"
     ui_menu_back_line
     printf '%sSelect%s [0-4]: ' "$C_ORANGE" "$C_RESET"
-    ui_read choice
+    ui_read choice || choice=0
     case "$(trim "${choice:-}")" in
       1) ui_clear; alerts_setup || true; ui_pause ;;
       2) ui_clear; alerts_send_test || true; ui_pause ;;

@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.1 — 2026-12-05
+
+### Fixed
+- **Menu frozen on Ubuntu 26.04 (bash 5.3)**: typed numbers were not shown,
+  no option reacted and Ctrl-C did not work. Input is now read in the
+  terminal's normal line mode (no readline over a separate fd), which works
+  the same on every bash version — including `curl … | sudo bash`
+- Ctrl-D (EOF) at a menu acts as "Back" instead of looping forever; starting
+  the menu without a terminal prints a clear error
+- `have_tty` no longer opens fd 3 (could clobber a caller's descriptor)
+
+**Upgrade on a server where the menu is frozen:** `sudo pgclock update --yes`
+(no menu or prompt needed), or re-run the install one-liner.
+
 ## 1.0.0 — 2026-12-05
 
 First stable release of **PGClockTB** (formerly MrClock ToolBox).

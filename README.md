@@ -8,7 +8,7 @@ Ops details: [docs/OPS.md](docs/OPS.md).
 ## Install
 
 ```bash
-curl -fsSL https://github.com/Mrclocks/ToolBox/releases/latest/download/install.sh | sudo bash
+curl -fsSL https://github.com/Mrclocks/PGClockTB/releases/latest/download/install.sh | sudo bash
 ```
 
 Then:

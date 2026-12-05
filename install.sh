@@ -4,7 +4,7 @@
 # Ubuntu 22–26 · Debian 12–13
 # =============================================================================
 # One-liner (always latest release — no version pin needed):
-#   curl -fsSL https://github.com/Mrclocks/ToolBox/releases/latest/download/install.sh | sudo bash
+#   curl -fsSL https://github.com/Mrclocks/PGClockTB/releases/latest/download/install.sh | sudo bash
 # After first install, re-run anytime without network:
 #   sudo pgclock      (legacy alias: mrclock)
 # =============================================================================
@@ -18,7 +18,7 @@ for __pgctb_v in $(compgen -e); do
 done
 unset __pgctb_v __pgctb_n
 
-PGCTB_REPO="${PGCTB_REPO:-Mrclocks/ToolBox}"
+PGCTB_REPO="${PGCTB_REPO:-Mrclocks/PGClockTB}"
 # "latest" resolves to the newest GitHub Release tag automatically
 PGCTB_REF="${PGCTB_REF:-latest}"
 PGCTB_INSTALL_DIR="${PGCTB_INSTALL_DIR:-/opt/pgclocktb}"

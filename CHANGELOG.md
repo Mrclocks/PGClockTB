@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0 — 2026-11-17
+## 1.0.0 — 2026-12-05
 
 First stable release of **PGClockTB** (formerly MrClock ToolBox).
 
@@ -25,6 +25,10 @@ Telegram alerts (0.10).
   GitHub and broke on servers without GitHub access. Installs are now atomic
   and never copy a tree onto itself
 - A `.asc` signature was reported "OK" when made by any key in root's keyring
+
+### Changed
+- Repository renamed to **Mrclocks/PGClockTB** (install URL updated). Old
+  `Mrclocks/ToolBox` URLs keep working through GitHub's redirect.
 
 ### Fixed during 1.0.0 review
 - **HAProxy setup failed when the panel listened on 443/80**: HAProxy was

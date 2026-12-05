@@ -18,7 +18,22 @@ Keep the **private** key offline / backed up; only the public key is embedded.
 Until a key is pinned, installs and updates are verified by checksum only and
 say so (`PGCTB_REQUIRE_SIGNATURE=1` makes that an error).
 
-## Every release
+## Every release (automatic)
+
+1. On `main`: set `VERSION` and add a `## <version> — <date>` section to
+   `CHANGELOG.md` (it becomes the release notes).
+2. GitHub → **Actions → Release → Run workflow** → enter the version
+   (e.g. `1.0.1`). Pushing a tag `v<version>` does the same.
+
+The workflow (`.github/workflows/release.yml`) refuses a version that does not
+match `VERSION`/`CHANGELOG.md` or already exists, runs shellcheck + bats,
+builds the assets, verifies them with the installer itself, and publishes the
+release (draft → upload → publish, so "latest" never lacks assets).
+To sign releases, add the repository secrets `RELEASE_GPG_PRIVATE_KEY`
+(ASCII-armored private key) and optionally `RELEASE_GPG_PASSPHRASE`, and pin
+the public key with `scripts/pin-release-key.sh`.
+
+## Manual release (fallback)
 
 1. Set `VERSION`, update `CHANGELOG.md`, tag `v<version>`.
 2. `./scripts/gen-checksums.sh` (optionally `RELEASE_TAG=v1.0.0`)

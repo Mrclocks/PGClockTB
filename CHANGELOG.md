@@ -11,6 +11,12 @@
   the menu without a terminal prints a clear error
 - `have_tty` no longer opens fd 3 (could clobber a caller's descriptor)
 
+### Tests
+- New real-terminal (pty) test drives the menu like a person — typed digits
+  echoed, submenus, Back/Exit, Y/n prompts, Backspace, Ctrl-C, Ctrl-D and
+  `curl | sudo bash` — on Ubuntu 22.04 / 24.04 / 26.04 (bash 5.1 / 5.2 / 5.3),
+  Debian 12 / 13 and a real VM, on every CI run
+
 **Upgrade on a server where the menu is frozen:** `sudo pgclock update --yes`
 (no menu or prompt needed), or re-run the install one-liner.
 

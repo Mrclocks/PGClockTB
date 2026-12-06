@@ -40,6 +40,7 @@ jobs:
         image:
           - ubuntu:22.04
           - ubuntu:24.04
+          - ubuntu:26.04   # bash 5.3 (the release that froze the menu)
           - debian:12
           - debian:13
     container:
@@ -51,8 +52,8 @@ jobs:
         run: |
           export DEBIAN_FRONTEND=noninteractive
           apt-get update -qq
-          apt-get install -y -qq bash ca-certificates curl iproute2 procps shellcheck bats \
-            openssh-server || apt-get install -y -qq bash ca-certificates curl iproute2 procps
+          apt-get install -y -qq bash ca-certificates curl iproute2 procps python3 shellcheck bats \
+            openssh-server || apt-get install -y -qq bash ca-certificates curl iproute2 procps python3
       - name: shellcheck (in-container)
         run: |
           if command -v shellcheck >/dev/null; then
@@ -77,6 +78,10 @@ jobs:
           bash -n modules/ufw.sh
           bash -n modules/ssh.sh
           bash -c 'source lib/common.sh; is_port 22; is_ipv4 1.2.3.4; ! is_ipv4 08.1.1.1'
+      - name: interactive menu in a real terminal (pty)
+        run: |
+          bash --version | head -n1
+          timeout 600 python3 scripts/menu-pty-test.py .
 
   vm-scenario:
     # Real VM (systemd, root, real netfilter): applies AND reverts real changes
@@ -89,3 +94,5 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq bats shellcheck dnsutils
       - name: Scenario smoke
         run: sudo bash scripts/scenario-smoke.sh "$GITHUB_WORKSPACE"
+      - name: interactive menu in a real terminal (pty)
+        run: sudo timeout 600 python3 scripts/menu-pty-test.py "$GITHUB_WORKSPACE"

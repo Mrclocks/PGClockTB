@@ -81,8 +81,8 @@ SSL details:
 
 - Auto-detect Panel vs Node paths; multi-domain SAN
 - Preflight: DNS hint + port 80 check
-- Deploys to `/var/lib/pasarguard/certs/` and/or `/var/lib/pg-node/certs/`
-- Auto-writes Panel/Node `.env` certificate paths (and restarts compose)
+- Writes the files exactly to the cert/key paths in the PasarGuard Panel/Node `.env` (defaults: `/var/lib/pasarguard/certs/<domain>/`, `/var/lib/pg-node/certs/`)
+- Writes `.env` paths only when none are set (and re-creates the containers)
 - Auto-renew via acme.sh cron + deploy hook (Repair menu if cron missing)
 
 Reverse proxy / backup: see [docs/OPS.md](docs/OPS.md).

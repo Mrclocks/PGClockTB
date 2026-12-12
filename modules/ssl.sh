@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Module: PasarGuard SSL issue + auto-renew (acme.sh)
-# Panel certs  → /var/lib/pasarguard/certs/<domain>/fullchain.pem + privkey.pem (official)
-# Node certs   → /var/lib/pg-node/certs/ssl_cert.pem + ssl_key.pem
+# Target files are read from the PasarGuard .env first, so the certificate lands
+# exactly where the panel/node already looks for it:
+#   Panel → UVICORN_SSL_CERTFILE / UVICORN_SSL_KEYFILE in /opt/pasarguard/.env
+#   Node  → SSL_CERT_FILE / SSL_KEY_FILE in /opt/pg-node/.env (or compose env)
+# (container paths are mapped to host paths through the compose bind mounts).
+# Defaults when .env has no path:
+#   Panel → /var/lib/pasarguard/certs/<domain>/fullchain.pem + privkey.pem (official)
+#   Node  → /var/lib/pg-node/certs/ssl_cert.pem + ssl_key.pem
 # shellcheck shell=bash
 
 SSL_PANEL_ROOT="${SSL_PANEL_ROOT:-/var/lib/pasarguard}"
@@ -19,11 +25,15 @@ SSL_ACME_BIN="${SSL_ACME_BIN:-${SSL_ACME_HOME}/acme.sh}"
 SSL_POST_HOOK_FAILED="${SSL_POST_HOOK_FAILED:-${SSL_STATE_DIR}/acme-post-hook.failed}"
 SSL_HAPROXY_CERT_DIR="${SSL_HAPROXY_CERT_DIR:-/etc/haproxy/certs}"
 SSL_PANEL_APP_DIR="${SSL_PANEL_APP_DIR:-/opt/pasarguard}"
+SSL_NODE_APP_DIR="${SSL_NODE_APP_DIR:-/opt/pg-node}"
 SSL_VERIFY_TRIES="${SSL_VERIFY_TRIES:-30}"
 PROXY_CONFIG_FILE="${PROXY_CONFIG_FILE:-${PGCTB_STATE_DIR}/proxy/config.env}"
 SSL_CONFIG_KEYS=(
   SSL_ROLE SSL_PRIMARY SSL_DOMAINS SSL_KEY_TYPE SSL_METHOD SSL_EMAIL
   SSL_PANEL_CERT_DIR SSL_NODE_CERT_DIR SSL_HAPROXY_CERT_DIR SSL_ACME_HOME
+  SSL_PANEL_APP_DIR SSL_NODE_APP_DIR
+  SSL_PANEL_CERT_FILE SSL_PANEL_KEY_FILE SSL_PANEL_PATH_SOURCE
+  SSL_NODE_CERT_FILE SSL_NODE_KEY_FILE SSL_NODE_PATH_SOURCE
 )
 
 # --- detection / parsing ---------------------------------------------------
@@ -31,11 +41,10 @@ SSL_CONFIG_KEYS=(
 _ssl_detect_role() {
   # Prints: panel | node | both | none
   local has_panel=0 has_node=0
-  if [[ -d /opt/pasarguard ]] || [[ -d "$SSL_PANEL_ROOT" ]] || [[ -f /opt/pasarguard/.env ]] \
-      || [[ -f /opt/pasarguard/docker-compose.yml ]]; then
+  if [[ -d "$SSL_PANEL_APP_DIR" ]] || [[ -d "$SSL_PANEL_ROOT" ]]; then
     has_panel=1
   fi
-  if [[ -d /opt/pg-node ]] || [[ -d "$SSL_NODE_ROOT" ]] || [[ -f /opt/pg-node/docker-compose.yml ]]; then
+  if [[ -d "$SSL_NODE_APP_DIR" ]] || [[ -d "$SSL_NODE_ROOT" ]]; then
     has_node=1
   fi
   # Docker image name hints (best-effort)
@@ -207,12 +216,28 @@ _ssl_resolve_domain() {
   # All A + AAAA answers, one per line
   local domain="$1"
   if have_cmd dig; then
-    { dig +short A "$domain"; dig +short AAAA "$domain"; } 2>/dev/null | grep -E '^[0-9a-fA-F:.]+$' || true
+    # +short also prints CNAME targets — keep IP literals only
+    { dig +short A "$domain"; dig +short AAAA "$domain"; } 2>/dev/null \
+      | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9a-fA-F:]*:[0-9a-fA-F:.]*$' || true
   elif have_cmd getent; then
     getent ahosts "$domain" 2>/dev/null | awk '{print $1}' | sort -u
   elif have_cmd host; then
     host "$domain" 2>/dev/null | awk '/has (IPv6 )?address/{print $NF}'
   fi
+}
+
+_ssl_domains_have_aaaa() {
+  # 0 when any (non-wildcard) domain publishes an AAAA record
+  local d
+  for d in "$@"; do
+    [[ "$d" == \*.* ]] && continue
+    _ssl_resolve_domain "$d" | grep -q ':' && return 0
+  done
+  return 1
+}
+
+_ssl_host_has_ipv6() {
+  have_cmd ip && ip -6 addr show scope global 2>/dev/null | grep -q 'inet6'
 }
 
 _ssl_dns_points_here() {
@@ -249,16 +274,27 @@ _ssl_preflight_issue() {
   self_ip="$(_ssl_public_ip)"
   ui_box_start "SSL preflight"
   ui_kv "Server IP" "${self_ip:-(unknown)}"
-  local rc
+  local rc bad=0
   for d in "${domains[@]}"; do
+    [[ "$d" == \*.* ]] && continue
     rc=0
     _ssl_dns_points_here "$d" || rc=$?
     case "$rc" in
       0) ui_success "DNS looks OK for ${d}" ;;
       2) ui_info "DNS for ${d}: cannot verify from here (NAT / private IP) — make sure A/AAAA is this server" ;;
-      *) ui_warn "DNS for ${d} does not point to this server — Let's Encrypt will fail if A/AAAA is wrong" ;;
+      *) ui_warn "DNS for ${d} does not point to this server — Let's Encrypt will fail if A/AAAA is wrong"; bad=1 ;;
     esac
   done
+  if _ssl_domains_have_aaaa "${domains[@]}" && ! _ssl_host_has_ipv6; then
+    ui_warn "A domain has an AAAA (IPv6) record but this server has no IPv6 — remove the AAAA record if validation fails"
+  fi
+  if (( bad )) && have_tty; then
+    if ! ui_confirm "DNS does not point here — a failed attempt counts against Let's Encrypt limits. Continue anyway?" "N"; then
+      ui_box_end
+      ui_error "Aborted — fix the DNS A/AAAA records, wait for propagation, then retry."
+      return 1
+    fi
+  fi
   if _ssl_port80_busy; then
     owner="$(_ssl_port80_owner)"
     case "$owner" in
@@ -306,6 +342,146 @@ _ssl_ensure_dirs() {
   chmod 700 "$SSL_STATE_DIR" 2>/dev/null || true
 }
 
+# --- target paths (read from the PasarGuard .env) ----------------------------
+
+_ssl_compose_file() {
+  # Prints the compose file of an app dir (all names docker compose accepts)
+  local dir="$1" f
+  for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+    [[ -f "${dir}/${f}" ]] && { printf '%s\n' "${dir}/${f}"; return 0; }
+  done
+  return 1
+}
+
+_ssl_compose_mounts() {
+  # _ssl_compose_mounts APPDIR → "HOST|CONTAINER" bind mounts, one per line.
+  # Running containers are asked first (exact); else the compose file is parsed.
+  local dir="$1" cid file line src dst found=0
+  if have_cmd docker; then
+    while IFS= read -r cid; do
+      [[ -n "$cid" ]] || continue
+      while IFS='|' read -r src dst; do
+        [[ -n "$src" && -n "$dst" ]] || continue
+        printf '%s|%s\n' "${src%/}" "${dst%/}"
+        found=1
+      done < <(docker inspect -f '{{range .Mounts}}{{.Source}}|{{.Destination}}{{"\n"}}{{end}}' "$cid" 2>/dev/null)
+    done < <(cd "$dir" 2>/dev/null && docker compose ps -q 2>/dev/null)
+  fi
+  (( found )) && return 0
+  file="$(_ssl_compose_file "$dir")" || return 0
+  # Short syntax: - /host:/container[:ro]   (quoted or not)
+  while IFS= read -r line; do
+    line="$(trim "$line")"
+    [[ "$line" =~ ^-[[:space:]]*[\"\']?([^\"\':[:space:]]+):([^\"\':[:space:]]+)(:[a-z,]+)?[\"\']?$ ]] || continue
+    src="${BASH_REMATCH[1]}"
+    dst="${BASH_REMATCH[2]}"
+    [[ "$dst" == /* ]] || continue
+    case "$src" in
+      /*) ;;
+      ./*|../*|.) src="${dir%/}/${src#./}" ;;
+      *) continue ;;   # named volume — no host path
+    esac
+    printf '%s|%s\n' "${src%/}" "${dst%/}"
+  done <"$file"
+}
+
+_ssl_host_path() {
+  # _ssl_host_path APPDIR CONTAINER_PATH → host path of a file the container
+  # sees at CONTAINER_PATH (longest bind-mount match; unchanged when unmapped)
+  local dir="$1" cpath="$2" src dst best_src="" best_dst=""
+  while IFS='|' read -r src dst; do
+    [[ -n "$dst" ]] || continue
+    if [[ "$cpath" == "$dst" || "$cpath" == "${dst}/"* ]] && (( ${#dst} > ${#best_dst} )); then
+      best_src="$src"
+      best_dst="$dst"
+    fi
+  done < <(_ssl_compose_mounts "$dir")
+  if [[ -n "$best_dst" ]]; then
+    printf '%s%s\n' "$best_src" "${cpath#"$best_dst"}"
+  else
+    printf '%s\n' "$cpath"
+  fi
+}
+
+_ssl_compose_env_get() {
+  # Value of "KEY: value" / "- KEY=value" in a compose file (best-effort)
+  local file="$1" key="$2" line val
+  [[ -f "$file" ]] || return 1
+  line="$(grep -E "^[[:space:]]*(-[[:space:]]*)?${key}[[:space:]]*[:=]" "$file" | grep -vE '^[[:space:]]*#' | tail -n1)" || return 1
+  val="$(trim "$(sed -E "s/^[[:space:]]*(-[[:space:]]*)?${key}[[:space:]]*[:=]//" <<<"$line")")"
+  val="${val#\"}"; val="${val%\"}"
+  val="${val#\'}"; val="${val%\'}"
+  [[ -n "$val" ]] || return 1
+  printf '%s\n' "$val"
+}
+
+_ssl_resolve_targets() {
+  # _ssl_resolve_targets ROLE PRIMARY → sets SSL_{PANEL,NODE}_{CERT,KEY}_FILE
+  # (host paths) and SSL_{PANEL,NODE}_PATH_SOURCE (env | default).
+  # A path the user set in .env always wins: the files are written there under
+  # exactly that name. A path PGClockTB itself wrote earlier for another
+  # primary domain is not "the user's" and follows the new primary.
+  local role="$1" primary="$2" env c k file
+  local prev_src="${SSL_PANEL_PATH_SOURCE:-}" prev_cert="${SSL_PANEL_CERT_FILE:-}"
+  SSL_PANEL_CERT_FILE="" SSL_PANEL_KEY_FILE="" SSL_PANEL_PATH_SOURCE=""
+  SSL_NODE_CERT_FILE="" SSL_NODE_KEY_FILE="" SSL_NODE_PATH_SOURCE=""
+  case "$role" in
+    panel|both)
+      env="${SSL_PANEL_APP_DIR}/.env"
+      c="$(_ssl_env_get "$env" UVICORN_SSL_CERTFILE 2>/dev/null || true)"
+      k="$(_ssl_env_get "$env" UVICORN_SSL_KEYFILE 2>/dev/null || true)"
+      if [[ "$c" == /* && "$k" == /* ]] \
+          && ! [[ "$prev_src" == default && "$c" == "$prev_cert" ]]; then
+        SSL_PANEL_CERT_FILE="$(_ssl_host_path "$SSL_PANEL_APP_DIR" "$c")"
+        SSL_PANEL_KEY_FILE="$(_ssl_host_path "$SSL_PANEL_APP_DIR" "$k")"
+        SSL_PANEL_PATH_SOURCE="env"
+      else
+        SSL_PANEL_CERT_FILE="${SSL_PANEL_CERT_DIR}/${primary}/fullchain.pem"
+        SSL_PANEL_KEY_FILE="${SSL_PANEL_CERT_DIR}/${primary}/privkey.pem"
+        SSL_PANEL_PATH_SOURCE=default
+      fi
+      ;;
+  esac
+  case "$role" in
+    node|both)
+      env="${SSL_NODE_APP_DIR}/.env"
+      file="$(_ssl_compose_file "$SSL_NODE_APP_DIR" 2>/dev/null || true)"
+      c="$(_ssl_env_get "$env" SSL_CERT_FILE 2>/dev/null || _ssl_compose_env_get "$file" SSL_CERT_FILE 2>/dev/null || true)"
+      k="$(_ssl_env_get "$env" SSL_KEY_FILE 2>/dev/null || _ssl_compose_env_get "$file" SSL_KEY_FILE 2>/dev/null || true)"
+      if [[ "$c" == /* && "$k" == /* ]]; then
+        SSL_NODE_CERT_FILE="$(_ssl_host_path "$SSL_NODE_APP_DIR" "$c")"
+        SSL_NODE_KEY_FILE="$(_ssl_host_path "$SSL_NODE_APP_DIR" "$k")"
+        SSL_NODE_PATH_SOURCE="env"
+      else
+        SSL_NODE_CERT_FILE="${SSL_NODE_CERT_DIR}/ssl_cert.pem"
+        SSL_NODE_KEY_FILE="${SSL_NODE_CERT_DIR}/ssl_key.pem"
+        SSL_NODE_PATH_SOURCE=default
+      fi
+      ;;
+  esac
+  return 0
+}
+
+_ssl_show_targets() {
+  local role="$1"
+  ui_box_start "Certificate files will be written to"
+  case "$role" in
+    panel|both)
+      ui_kv "Panel cert" "${SSL_PANEL_CERT_FILE}"
+      ui_kv "Panel key" "${SSL_PANEL_KEY_FILE}"
+      ui_kv "Source" "$([[ "$SSL_PANEL_PATH_SOURCE" == env ]] && echo "${SSL_PANEL_APP_DIR}/.env (your paths)" || echo "PasarGuard default layout")"
+      ;;
+  esac
+  case "$role" in
+    node|both)
+      ui_kv "Node cert" "${SSL_NODE_CERT_FILE}"
+      ui_kv "Node key" "${SSL_NODE_KEY_FILE}"
+      ui_kv "Source" "$([[ "$SSL_NODE_PATH_SOURCE" == env ]] && echo "${SSL_NODE_APP_DIR}/.env (your paths)" || echo "pg-node default layout")"
+      ;;
+  esac
+  ui_box_end
+}
+
 # --- acme.sh ---------------------------------------------------------------
 
 _ssl_ensure_acme() {
@@ -314,44 +490,44 @@ _ssl_ensure_acme() {
     return 0
   fi
   ui_info "Installing acme.sh..."
-  if ! apt_install_safe curl socat cron; then
+  if ! apt_install_safe curl socat cron openssl tar; then
     ui_warn "Could not apt-install curl/socat/cron — continuing if already present"
   fi
+  have_cmd systemctl && systemctl enable --now cron >/dev/null 2>&1 || true
   if ! have_cmd curl; then
     ui_error "curl is required to install acme.sh"
     return 1
   fi
-  local installer
-  installer="$(mktemp)"
-  if ! curl -fsSL https://get.acme.sh -o "$installer"; then
-    rm -f "$installer"
-    ui_error "Failed to download acme.sh installer"
+  local work rc=1 src
+  work="$(mktemp -d)"
+  # get.acme.sh is a thin wrapper around the GitHub tarball; when it is
+  # unreachable (filtered networks) fall back to GitHub / its mirror directly.
+  for src in https://github.com/acmesh-official/acme.sh/archive/master.tar.gz \
+             https://codeload.github.com/acmesh-official/acme.sh/tar.gz/master; do
+    if curl -fsSL --retry 2 --max-time 60 "$src" -o "${work}/acme.tgz" \
+        && tar -xzf "${work}/acme.tgz" -C "$work" 2>/dev/null; then
+      rc=0
+      break
+    fi
+  done
+  if (( rc != 0 )); then
+    rm -rf "$work"
+    ui_error "Failed to download acme.sh (github.com unreachable?)"
     return 1
   fi
-  if [[ -n "$email" ]]; then
-    if ! sh "$installer" -s email="$email"; then
-      rm -f "$installer"
-      ui_error "acme.sh installer failed"
-      return 1
-    fi
-  else
-    if ! sh "$installer"; then
-      rm -f "$installer"
-      ui_error "acme.sh installer failed"
-      return 1
-    fi
+  local -a inst=(--install --home "$SSL_ACME_HOME")
+  [[ -n "$email" ]] && inst+=(--accountemail "$email")
+  if ! (cd "${work}"/acme.sh-* && ./acme.sh "${inst[@]}" >/dev/null); then
+    rm -rf "$work"
+    ui_error "acme.sh installer failed"
+    return 1
   fi
-  rm -f "$installer"
-  # Ensure PATH for current shell
-  if [[ ! -x "$SSL_ACME_BIN" && -x "${HOME}/.acme.sh/acme.sh" ]]; then
-    SSL_ACME_HOME="${HOME}/.acme.sh"
-    SSL_ACME_BIN="${SSL_ACME_HOME}/acme.sh"
-  fi
+  rm -rf "$work"
   if [[ ! -x "$SSL_ACME_BIN" ]]; then
     ui_error "acme.sh not found after install at ${SSL_ACME_BIN}"
     return 1
   fi
-  # Prefer Let's Encrypt
+  # Prefer Let's Encrypt (acme.sh defaults to ZeroSSL, which needs an EAB account)
   "$SSL_ACME_BIN" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
   ui_success "acme.sh ready"
   return 0
@@ -359,11 +535,14 @@ _ssl_ensure_acme() {
 
 _ssl_write_deploy_hook() {
   mkdir -p "$SSL_STATE_DIR"
-  cat >"$SSL_DEPLOY_HOOK" <<'HOOK'
+  local tmp
+  tmp="$(mktemp "${SSL_STATE_DIR}/.hook.XXXXXX")"
+  cat >"$tmp" <<'HOOK'
 #!/usr/bin/env bash
 # PGClockTB SSL deploy hook — runs after issue/renew (acme.sh --reloadcmd / cron)
 set -uo pipefail
-STATE_DIR="${PGCTB_SSL_STATE_DIR:-/var/lib/pgclocktb/ssl}"
+PATH="${PATH:-/usr/bin:/bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin"
+STATE_DIR="${PGCTB_SSL_STATE_DIR:-__PGCTB_SSL_STATE_DIR__}"
 CONFIG="${STATE_DIR}/config.env"
 if [[ ! -f "$CONFIG" ]]; then
   echo "[ssl-deploy] missing config: $CONFIG" >&2
@@ -371,10 +550,13 @@ if [[ ! -f "$CONFIG" ]]; then
 fi
 
 # Parse KEY=VALUE (never source: values must not be executed)
+KEYS='SSL_ROLE|SSL_PRIMARY|SSL_DOMAINS|SSL_PANEL_CERT_DIR|SSL_NODE_CERT_DIR|SSL_HAPROXY_CERT_DIR|SSL_ACME_HOME|SSL_PANEL_APP_DIR|SSL_NODE_APP_DIR|SSL_PANEL_CERT_FILE|SSL_PANEL_KEY_FILE|SSL_PANEL_PATH_SOURCE|SSL_NODE_CERT_FILE|SSL_NODE_KEY_FILE'
 SSL_ROLE="" SSL_PRIMARY="" SSL_DOMAINS="" SSL_PANEL_CERT_DIR="" SSL_NODE_CERT_DIR=""
-SSL_HAPROXY_CERT_DIR="" SSL_ACME_HOME=""
+SSL_HAPROXY_CERT_DIR="" SSL_ACME_HOME="" SSL_PANEL_APP_DIR="" SSL_NODE_APP_DIR=""
+SSL_PANEL_CERT_FILE="" SSL_PANEL_KEY_FILE="" SSL_PANEL_PATH_SOURCE=""
+SSL_NODE_CERT_FILE="" SSL_NODE_KEY_FILE=""
 while IFS= read -r line || [[ -n "$line" ]]; do
-  [[ "$line" =~ ^(SSL_ROLE|SSL_PRIMARY|SSL_DOMAINS|SSL_PANEL_CERT_DIR|SSL_NODE_CERT_DIR|SSL_HAPROXY_CERT_DIR|SSL_ACME_HOME)=(.*)$ ]] || continue
+  [[ "$line" =~ ^(${KEYS})=(.*)$ ]] || continue
   key="${BASH_REMATCH[1]}"
   val="${BASH_REMATCH[2]}"
   if [[ "$val" =~ ^\"(.*)\"$ ]] || [[ "$val" =~ ^\'(.*)\'$ ]]; then val="${BASH_REMATCH[1]}"; fi
@@ -384,6 +566,8 @@ done <"$CONFIG"
 PANEL_DIR="${SSL_PANEL_CERT_DIR:-/var/lib/pasarguard/certs}"
 NODE_DIR="${SSL_NODE_CERT_DIR:-/var/lib/pg-node/certs}"
 HAPROXY_DIR="${SSL_HAPROXY_CERT_DIR:-/etc/haproxy/certs}"
+PANEL_APP="${SSL_PANEL_APP_DIR:-/opt/pasarguard}"
+NODE_APP="${SSL_NODE_APP_DIR:-/opt/pg-node}"
 PRIMARY="${SSL_PRIMARY:-}"
 ROLE="${SSL_ROLE:-panel}"
 LIVE_DIR="${STATE_DIR}/live"
@@ -393,6 +577,16 @@ if [[ -z "$PRIMARY" ]]; then
   echo "[ssl-deploy] SSL_PRIMARY empty" >&2
   exit 1
 fi
+PANEL_CERT="${SSL_PANEL_CERT_FILE:-${PANEL_DIR}/${PRIMARY}/fullchain.pem}"
+PANEL_KEY="${SSL_PANEL_KEY_FILE:-${PANEL_DIR}/${PRIMARY}/privkey.pem}"
+NODE_CERT="${SSL_NODE_CERT_FILE:-${NODE_DIR}/ssl_cert.pem}"
+NODE_KEY="${SSL_NODE_KEY_FILE:-${NODE_DIR}/ssl_key.pem}"
+for p in "$PANEL_CERT" "$PANEL_KEY" "$NODE_CERT" "$NODE_KEY"; do
+  if [[ "$p" != /* || "$p" == *$'\n'* || "$p" == */../* ]]; then
+    echo "[ssl-deploy] refusing unsafe target path in config: $p" >&2
+    exit 1
+  fi
+done
 read -r -a ALL_DOMAINS <<<"${SSL_DOMAINS:-$PRIMARY}"
 DOMAINS=()   # names that get their own files (wildcards are covered by the cert only)
 for d in "${ALL_DOMAINS[@]}"; do
@@ -445,22 +639,45 @@ if [[ "${SSL_DEPLOY_FORCE_RELOAD:-0}" != "1" && -f "$FP_FILE" && "$(cat "$FP_FIL
 fi
 
 install_file() {
-  # install_file SRC DEST MODE
-  local tmp
-  tmp="$(mktemp "$(dirname "$2")/.deploy.XXXXXX")" || return 1
-  cat "$1" >"$tmp" && chmod "$3" "$tmp" && mv -f "$tmp" "$2"
+  # install_file SRC DEST MODE — atomic replace; keeps the owner of an existing
+  # DEST (a container may run as a non-root user that must keep reading it)
+  local src="$1" dest="$2" mode="$3" dir tmp
+  dir="$(dirname "$dest")"
+  mkdir -p "$dir" || return 1
+  tmp="$(mktemp "${dir}/.deploy.XXXXXX")" || return 1
+  if ! cat "$src" >"$tmp" || ! chmod "$mode" "$tmp"; then
+    rm -f "$tmp"; return 1
+  fi
+  [[ -e "$dest" ]] && chown --reference="$dest" "$tmp" 2>/dev/null
+  mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
+}
+
+install_pair() {
+  # install_pair CERT_DEST KEY_DEST — same path for both ⇒ one combined PEM
+  local cdest="$1" kdest="$2" tmp rc=0
+  if [[ "$cdest" == "$kdest" ]]; then
+    tmp="$(mktemp)" || return 1
+    cat "$SRC_CERT" "$SRC_KEY" >"$tmp" && install_file "$tmp" "$cdest" 600 || rc=1
+    rm -f "$tmp"
+    return "$rc"
+  fi
+  install_file "$SRC_CERT" "$cdest" 644 || rc=1
+  install_file "$SRC_KEY" "$kdest" 600 || rc=1
+  return "$rc"
 }
 
 deploy_panel() {
-  # Official PasarGuard layout: certs/<domain>/fullchain.pem + privkey.pem
-  # (/var/lib/pasarguard is bind-mounted into the panel container).
-  mkdir -p "$PANEL_DIR" || { FAIL=1; return; }
+  # 1) Exactly the files the panel .env points at (UVICORN_SSL_CERTFILE/KEYFILE)
+  install_pair "$PANEL_CERT" "$PANEL_KEY" || FAIL=1
+  echo "[ssl-deploy] panel: ${PANEL_CERT} + ${PANEL_KEY}"
   local d
   for d in "${DOMAINS[@]}"; do
-    mkdir -p "${PANEL_DIR}/${d}" || { FAIL=1; continue; }
-    chmod 755 "${PANEL_DIR}/${d}" 2>/dev/null || true
-    install_file "$SRC_CERT" "${PANEL_DIR}/${d}/fullchain.pem" 644 || FAIL=1
-    install_file "$SRC_KEY" "${PANEL_DIR}/${d}/privkey.pem" 600 || FAIL=1
+    # 2) Official layout per SAN name (only when PGClockTB chose the layout,
+    #    never extra folders next to a path the user picked in .env)
+    if [[ "${SSL_PANEL_PATH_SOURCE:-default}" != env ]]; then
+      install_pair "${PANEL_DIR}/${d}/fullchain.pem" "${PANEL_DIR}/${d}/privkey.pem" || FAIL=1
+      chmod 755 "${PANEL_DIR}/${d}" 2>/dev/null || true
+    fi
     # Pre-0.7 layout (<domain>.cer): keep refreshing it only where it exists,
     # so an .env that still points there never serves an expired cert.
     if [[ -f "${PANEL_DIR}/${d}.cer" ]]; then
@@ -493,28 +710,37 @@ deploy_node() {
   # The panel pins the node certificate (admins paste it in Panel → Nodes).
   # A changed cert breaks panel↔node until it is pasted again, so: keep the
   # original once, and raise a loud marker whenever the node cert changes.
-  mkdir -p "$NODE_DIR" || { FAIL=1; return; }
-  chmod 700 "$NODE_DIR" 2>/dev/null || true
-  local cur="${NODE_DIR}/ssl_cert.pem"
-  if [[ -f "$cur" && ! -f "${cur}.pre-pgclocktb" ]]; then
-    cp -a "$cur" "${cur}.pre-pgclocktb" || FAIL=1
-    [[ -f "${NODE_DIR}/ssl_key.pem" ]] && { cp -a "${NODE_DIR}/ssl_key.pem" "${NODE_DIR}/ssl_key.pem.pre-pgclocktb" || FAIL=1; }
+  mkdir -p "$(dirname "$NODE_CERT")" "$(dirname "$NODE_KEY")" || { FAIL=1; return; }
+  if [[ -f "$NODE_CERT" && ! -f "${NODE_CERT}.pre-pgclocktb" ]]; then
+    cp -a "$NODE_CERT" "${NODE_CERT}.pre-pgclocktb" || FAIL=1
+    [[ -f "$NODE_KEY" && "$NODE_KEY" != "$NODE_CERT" ]] \
+      && { cp -a "$NODE_KEY" "${NODE_KEY}.pre-pgclocktb" || FAIL=1; }
   fi
-  if [[ -f "$cur" ]] && cmp -s "$SRC_CERT" "$cur"; then
+  if [[ -f "$NODE_CERT" && -f "$NODE_KEY" ]] && cmp -s "$SRC_CERT" "$NODE_CERT" \
+      && { [[ "$NODE_KEY" == "$NODE_CERT" ]] || cmp -s "$SRC_KEY" "$NODE_KEY"; }; then
     return 0
   fi
-  install_file "$SRC_CERT" "$cur" 644 || FAIL=1
-  install_file "$SRC_KEY" "${NODE_DIR}/ssl_key.pem" 600 || FAIL=1
+  install_pair "$NODE_CERT" "$NODE_KEY" || FAIL=1
+  NODE_CHANGED=1
   date -u +%Y-%m-%dT%H:%M:%SZ >"${STATE_DIR}/node-cert-changed"
-  echo "[ssl-deploy] NODE CERTIFICATE CHANGED — paste the new ${cur} into Panel → Nodes" >&2
-  logger -t pgclocktb-ssl "node certificate changed: paste ${cur} into Panel -> Nodes" 2>/dev/null || true
+  echo "[ssl-deploy] node: ${NODE_CERT} + ${NODE_KEY}"
+  echo "[ssl-deploy] NODE CERTIFICATE CHANGED — paste the new ${NODE_CERT} into Panel → Nodes" >&2
+  logger -t pgclocktb-ssl "node certificate changed: paste ${NODE_CERT} into Panel -> Nodes" 2>/dev/null || true
+}
+
+compose_file() {
+  local f
+  for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+    [[ -f "${1}/${f}" ]] && return 0
+  done
+  return 1
 }
 
 reload_compose() {
-  local dir="$1"
-  (( CHANGED )) || return 0
-  [[ -d "$dir" ]] || return 0
-  [[ -f "${dir}/docker-compose.yml" || -f "${dir}/compose.yml" ]] || return 0
+  # Cert files changed, .env did not → a restart makes the app re-read them
+  local dir="$1" need="${2:-$CHANGED}"
+  (( need )) || return 0
+  [[ -d "$dir" ]] && compose_file "$dir" || return 0
   command -v docker >/dev/null 2>&1 || return 0
   if ! (cd "$dir" && docker compose restart >/dev/null 2>&1) \
       && ! (cd "$dir" && docker-compose restart >/dev/null 2>&1); then
@@ -523,6 +749,7 @@ reload_compose() {
   fi
 }
 
+NODE_CHANGED=0
 case "$ROLE" in
   none) ;;   # deployment switched off (e.g. original node certificate restored)
   node) deploy_node ;;
@@ -532,14 +759,14 @@ esac
 panel_serves_tls() {
   # The panel only needs a restart when uvicorn itself serves TLS. Behind
   # HAProxy (UVICORN_SSL_* commented) a restart is a needless user outage.
-  local env="/opt/pasarguard/.env"
+  local env="${PANEL_APP}/.env"
   [[ -f "$env" ]] || return 0
   grep -qE '^[[:space:]]*UVICORN_SSL_CERTFILE[[:space:]]*=' "$env"
 }
 
 reload_panel() {
   if panel_serves_tls; then
-    reload_compose /opt/pasarguard
+    reload_compose "$PANEL_APP"
   elif (( CHANGED )); then
     echo "[ssl-deploy] panel serves plain HTTP behind a proxy — no restart needed"
   fi
@@ -547,8 +774,8 @@ reload_panel() {
 
 case "$ROLE" in
   none) ;;
-  node) reload_compose /opt/pg-node ;;
-  both) reload_panel; reload_compose /opt/pg-node ;;
+  node) reload_compose "$NODE_APP" "$NODE_CHANGED" ;;
+  both) reload_panel; reload_compose "$NODE_APP" "$NODE_CHANGED" ;;
   *) reload_panel ;;
 esac
 
@@ -560,17 +787,31 @@ printf '%s\n' "$FP" >"$FP_FILE"
 date -u +%Y-%m-%dT%H:%M:%SZ >"${STATE_DIR}/last_deploy.txt"
 echo "[ssl-deploy] OK role=${ROLE} primary=${PRIMARY} changed=${CHANGED}"
 HOOK
-  chmod 700 "$SSL_DEPLOY_HOOK"
+  _ssl_finish_hook "$tmp" "$SSL_DEPLOY_HOOK"
+}
+
+_ssl_finish_hook() {
+  # Bake the real state dir in (cron renewals run without PGCTB_SSL_STATE_DIR)
+  # and publish atomically.
+  local tmp="$1" dest="$2" esc
+  esc="$(printf '%s' "$SSL_STATE_DIR" | sed -e 's/[\/&|]/\\&/g')"
+  sed -i "s|__PGCTB_SSL_STATE_DIR__|${esc}|g" "$tmp"
+  chmod 700 "$tmp"
+  mv -f "$tmp" "$dest"
 }
 
 # Temporarily free :80 for ACME HTTP-01 (esp. when HAProxy owns it).
 _ssl_write_acme_port_hooks() {
   mkdir -p "$SSL_STATE_DIR"
-  cat >"$SSL_PRE_HOOK" <<'HOOK'
+  local pre post
+  pre="$(mktemp "${SSL_STATE_DIR}/.hook.XXXXXX")"
+  post="$(mktemp "${SSL_STATE_DIR}/.hook.XXXXXX")"
+  cat >"$pre" <<'HOOK'
 #!/usr/bin/env bash
 # Stop reverse proxies that hold :80 so acme.sh --standalone can bind.
 set -euo pipefail
-STATE_DIR="${PGCTB_SSL_STATE_DIR:-/var/lib/pgclocktb/ssl}"
+PATH="${PATH:-/usr/bin:/bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin"
+STATE_DIR="${PGCTB_SSL_STATE_DIR:-__PGCTB_SSL_STATE_DIR__}"
 STOPPED="${STATE_DIR}/.acme-stopped-services"
 mkdir -p "$STATE_DIR"
 : >"$STOPPED"
@@ -585,11 +826,12 @@ done
 # Brief wait for sockets to release
 sleep 1
 HOOK
-  cat >"$SSL_POST_HOOK" <<'HOOK'
+  cat >"$post" <<'HOOK'
 #!/usr/bin/env bash
 # Restart services stopped by acme-pre-hook.
 set -euo pipefail
-STATE_DIR="${PGCTB_SSL_STATE_DIR:-/var/lib/pgclocktb/ssl}"
+PATH="${PATH:-/usr/bin:/bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin"
+STATE_DIR="${PGCTB_SSL_STATE_DIR:-__PGCTB_SSL_STATE_DIR__}"
 STOPPED="${STATE_DIR}/.acme-stopped-services"
 [[ -f "$STOPPED" ]] || exit 0
 FAILED="${STATE_DIR}/acme-post-hook.failed"
@@ -620,7 +862,8 @@ if ((${#failed[@]} > 0)); then
 fi
 rm -f "$FAILED"
 HOOK
-  chmod 700 "$SSL_PRE_HOOK" "$SSL_POST_HOOK"
+  _ssl_finish_hook "$pre" "$SSL_PRE_HOOK"
+  _ssl_finish_hook "$post" "$SSL_POST_HOOK"
 }
 
 _ssl_panel_behind_haproxy() {
@@ -696,6 +939,8 @@ _ssl_load_config() {
   SSL_EMAIL=""
   SSL_KEY_TYPE=""
   SSL_METHOD=""
+  SSL_PANEL_CERT_FILE="" SSL_PANEL_KEY_FILE="" SSL_PANEL_PATH_SOURCE=""
+  SSL_NODE_CERT_FILE="" SSL_NODE_KEY_FILE="" SSL_NODE_PATH_SOURCE=""
   # Paths keep their module defaults unless the file overrides them
   kv_load_file "$SSL_CONFIG_FILE" "${SSL_CONFIG_KEYS[@]}"
   SSL_PANEL_CERT_DIR="${SSL_PANEL_CERT_DIR:-${SSL_PANEL_ROOT}/certs}"
@@ -703,6 +948,8 @@ _ssl_load_config() {
   SSL_HAPROXY_CERT_DIR="${SSL_HAPROXY_CERT_DIR:-/etc/haproxy/certs}"
   SSL_ACME_HOME="${SSL_ACME_HOME:-/root/.acme.sh}"
   SSL_ACME_BIN="${SSL_ACME_HOME}/acme.sh"
+  SSL_PANEL_APP_DIR="${SSL_PANEL_APP_DIR:-/opt/pasarguard}"
+  SSL_NODE_APP_DIR="${SSL_NODE_APP_DIR:-/opt/pg-node}"
 }
 
 _ssl_ecc_args() {
@@ -741,6 +988,12 @@ _ssl_method_args() {
         SSL_METHOD_ARGS=(--standalone --httpport "$aport")
       else
         SSL_METHOD_ARGS=(--standalone --pre-hook "$SSL_PRE_HOOK" --post-hook "$SSL_POST_HOOK")
+        # Let's Encrypt prefers IPv6: with an AAAA record the standalone server
+        # must listen on [::]:80 too (dual-stack), or validation fails.
+        if (( $# == 0 )) && [[ -n "${SSL_PRIMARY:-}" ]]; then set -- "$SSL_PRIMARY"; fi
+        if (( $# > 0 )) && _ssl_host_has_ipv6 && _ssl_domains_have_aaaa "$@"; then
+          SSL_METHOD_ARGS+=(--listen-v6)
+        fi
       fi
       ;;
   esac
@@ -828,7 +1081,7 @@ _ssl_staging_test() {
   for d in "$@"; do d_args+=(-d "$d"); done
   tmp="$(mktemp -d)"
   ui_info "Staging test (Let's Encrypt test CA, nothing is installed)..."
-  _ssl_method_args
+  _ssl_method_args "$@"
   PGCTB_SSL_STATE_DIR="$SSL_STATE_DIR" "$SSL_ACME_BIN" --issue --staging --force \
     --cert-home "$tmp" "${d_args[@]}" --keylength ec-256 "${SSL_METHOD_ARGS[@]}" || rc=$?
   rm -rf "$tmp"
@@ -863,7 +1116,7 @@ _ssl_issue_cert() {
   fi
   _ssl_write_acme_port_hooks
   rm -f "$SSL_POST_HOOK_FAILED"
-  _ssl_method_args
+  _ssl_method_args "${domains[@]}"
 
   local reuse=0
   if [[ "${SSL_FORCE_REISSUE:-0}" != "1" ]] && _ssl_existing_cert_ok "$primary" "${domains[@]}"; then
@@ -927,8 +1180,13 @@ _ssl_issue_cert() {
       --fullchain-file "$fullchain" \
       --key-file "$keyfile" \
       --reloadcmd "$SSL_DEPLOY_HOOK"; then
-    ui_error "acme.sh --install-cert failed"
-    return 1
+    # acme.sh also reports a failing reload command here; the files may well
+    # be in place — the explicit deploy below decides.
+    if [[ ! -s "$fullchain" || ! -s "$keyfile" ]]; then
+      ui_error "acme.sh --install-cert failed"
+      return 1
+    fi
+    ui_warn "acme.sh --install-cert reported an error — retrying the deploy step"
   fi
 
   # Run deploy once now (covers node copy + multi-domain aliases)
@@ -1035,39 +1293,47 @@ _ssl_compose_upsert_env() {
 }
 
 _ssl_restart_compose() {
-  local dir="$1"
-  local label="$2"
+  # _ssl_restart_compose DIR LABEL [recreate]
+  # recreate: .env changed → containers must be re-created (docker compose
+  # restart keeps the OLD environment, so new UVICORN_SSL_* / SSL_* paths
+  # would never be used). Otherwise a plain restart re-reads the cert files.
+  local dir="$1" label="$2" mode="${3:-restart}"
   [[ -d "$dir" ]] || return 0
-  [[ -f "${dir}/docker-compose.yml" || -f "${dir}/compose.yml" ]] || return 0
+  _ssl_compose_file "$dir" >/dev/null || return 0
   if ! have_cmd docker; then
-    ui_warn "docker not found — restart ${label} manually: cd ${dir} && docker compose restart"
+    ui_warn "docker not found — restart ${label} manually: cd ${dir} && docker compose up -d --force-recreate"
     return 0
   fi
+  local -a args=(restart)
+  [[ "$mode" == recreate ]] && args=(up -d --force-recreate --remove-orphans)
   ui_info "Restarting ${label}..."
-  if (cd "$dir" && docker compose restart >/dev/null 2>&1) \
-      || (cd "$dir" && docker-compose restart >/dev/null 2>&1); then
+  if (cd "$dir" && docker compose "${args[@]}" >/dev/null 2>&1) \
+      || (cd "$dir" && docker-compose "${args[@]}" >/dev/null 2>&1); then
     ui_success "${label} restarted"
   else
-    ui_warn "Could not restart ${label} — run: cd ${dir} && docker compose restart"
+    ui_warn "Could not restart ${label} — run: cd ${dir} && docker compose ${args[*]}"
   fi
 }
 
 _ssl_apply_env_paths() {
-  # Write certificate paths into Panel/Node env (and node compose) automatically.
+  # Point Panel/Node at the deployed files.
+  # * Paths that came from .env (SOURCE=env): the files were written exactly
+  #   there, .env is already right → never rewritten.
+  # * Default paths: written into .env (panel: verified, rolled back on failure).
   # When HAProxy panel mode is active, keep UVICORN_SSL_* commented (local HTTP).
   local role="$1"
   local primary="$2"
-  local panel_env="/opt/pasarguard/.env"
-  local node_env="/opt/pg-node/.env"
-  local node_compose="/opt/pg-node/docker-compose.yml"
-  local cert_path key_path applied=0
+  local panel_env="${SSL_PANEL_APP_DIR}/.env"
+  local node_env="${SSL_NODE_APP_DIR}/.env"
+  local node_compose cert_path key_path applied=0
+  node_compose="$(_ssl_compose_file "$SSL_NODE_APP_DIR" 2>/dev/null || true)"
+  [[ -n "${SSL_PANEL_PATH_SOURCE:-}${SSL_NODE_PATH_SOURCE:-}" ]] || _ssl_resolve_targets "$role" "$primary"
 
   case "$role" in
     panel|both)
-      panel_env="${SSL_PANEL_APP_DIR}/.env"
       if [[ -d "$SSL_PANEL_APP_DIR" ]]; then
-        cert_path="${SSL_PANEL_CERT_DIR}/${primary}/fullchain.pem"
-        key_path="${SSL_PANEL_CERT_DIR}/${primary}/privkey.pem"
+        cert_path="$SSL_PANEL_CERT_FILE"
+        key_path="$SSL_PANEL_KEY_FILE"
         if [[ ! -f "$panel_env" ]]; then
           touch "$panel_env"
           chmod 600 "$panel_env"
@@ -1097,44 +1363,51 @@ _ssl_apply_env_paths() {
 
   case "$role" in
     node|both)
-      if [[ -d /opt/pg-node ]] || [[ -d "$SSL_NODE_CERT_DIR" ]]; then
-        cert_path="${SSL_NODE_CERT_DIR}/ssl_cert.pem"
-        key_path="${SSL_NODE_CERT_DIR}/ssl_key.pem"
-        if [[ -d /opt/pg-node ]]; then
-          if [[ -f "$node_env" ]]; then
-            if declare -F backup_file >/dev/null 2>&1; then
-              backup_file "$node_env" || true
-            else
-              cp -a "$node_env" "${node_env}.bak.pgclocktb.$(date +%Y%m%d%H%M%S)" 2>/dev/null || true
-            fi
-          else
-            touch "$node_env"
-            chmod 600 "$node_env" 2>/dev/null || true
-          fi
-          _ssl_env_upsert "$node_env" "SSL_CERT_FILE" "$cert_path" bare
-          _ssl_env_upsert "$node_env" "SSL_KEY_FILE" "$key_path" bare
-          ui_success "Node .env updated: ${node_env}"
-          ui_kv "SSL_CERT_FILE" "$cert_path"
-          ui_kv "SSL_KEY_FILE" "$key_path"
-          if [[ -f "$node_compose" ]]; then
-            if declare -F backup_file >/dev/null 2>&1; then
-              backup_file "$node_compose" || true
-            fi
-            _ssl_compose_upsert_env "$node_compose" "SSL_CERT_FILE" "$cert_path" || true
-            _ssl_compose_upsert_env "$node_compose" "SSL_KEY_FILE" "$key_path" || true
-            ui_info "Node docker-compose SSL paths refreshed (if keys were present)"
-          fi
-          _ssl_restart_compose /opt/pg-node "PasarGuard node"
-          applied=1
+      cert_path="$SSL_NODE_CERT_FILE"
+      key_path="$SSL_NODE_KEY_FILE"
+      if [[ ! -d "$SSL_NODE_APP_DIR" ]]; then
+        ui_warn "Node install dir ${SSL_NODE_APP_DIR} not found — cert files are on disk only"
+        ui_kv "SSL_CERT_FILE" "$cert_path"
+        ui_kv "SSL_KEY_FILE" "$key_path"
+      elif [[ "${SSL_NODE_PATH_SOURCE:-}" == env ]]; then
+        # Deploy hook already wrote the files at the .env paths and restarted
+        # the node when they changed — nothing to edit.
+        ui_success "Node uses the paths from its .env — files written there"
+        ui_kv "SSL_CERT_FILE" "$cert_path"
+        ui_kv "SSL_KEY_FILE" "$key_path"
+        applied=1
+      else
+        if [[ -f "$node_env" ]]; then
+          backup_file "$node_env" || true
         else
-          ui_warn "Node install dir /opt/pg-node not found — cert files are on disk only"
-          ui_kv "SSL_CERT_FILE" "$cert_path"
-          ui_kv "SSL_KEY_FILE" "$key_path"
+          touch "$node_env"
+          chmod 600 "$node_env" 2>/dev/null || true
         fi
+        _ssl_env_upsert "$node_env" "SSL_CERT_FILE" "$cert_path" bare
+        _ssl_env_upsert "$node_env" "SSL_KEY_FILE" "$key_path" bare
+        ui_success "Node .env updated: ${node_env}"
+        ui_kv "SSL_CERT_FILE" "$cert_path"
+        ui_kv "SSL_KEY_FILE" "$key_path"
+        if [[ -n "$node_compose" ]]; then
+          backup_file "$node_compose" || true
+          _ssl_compose_upsert_env "$node_compose" "SSL_CERT_FILE" "$cert_path" || true
+          _ssl_compose_upsert_env "$node_compose" "SSL_KEY_FILE" "$key_path" || true
+        fi
+        _ssl_restart_compose "$SSL_NODE_APP_DIR" "PasarGuard node" recreate
+        SSL_NODE_PATH_SOURCE="env"
+        applied=1
       fi
       ;;
   esac
 
+  # .env now holds these paths: remember that so renewals keep using them
+  if (( applied )) && [[ -n "$primary" ]]; then
+    local -a doms=()
+    local SSL_DOMAINS=""   # the list saved by this issue, not a stale global
+    kv_load_file "$SSL_CONFIG_FILE" SSL_DOMAINS
+    read -r -a doms <<<"${SSL_DOMAINS:-$primary}"
+    _ssl_save_config "$role" "$primary" "${doms[@]}"
+  fi
   if (( applied == 0 )); then
     ui_info "No Panel/Node install dirs found — paths were not written to .env"
   fi
@@ -1146,6 +1419,7 @@ _ssl_env_get() {
   local file="$1" key="$2" line val
   [[ -f "$file" ]] || return 1
   line="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "$file" | tail -n1)" || return 1
+  [[ -n "$line" ]] || return 1
   val="${line#*=}"
   val="$(trim "$val")"
   val="${val#\"}"; val="${val%\"}"
@@ -1192,48 +1466,71 @@ _ssl_panel_endpoint() {
 }
 
 _ssl_panel_sees_path() {
-  # 0 = panel container mounts PATH at the same path · 1 = it does not · 2 = cannot tell
-  local path="$1" cid src dst
+  # 0 = a panel container mounts PATH at the same path · 1 = it does not · 2 = cannot tell
+  # (every container of the project is checked: the first one may be the DB)
+  local path="$1" cid src dst any=0
   have_cmd docker || return 2
-  cid="$(cd "$SSL_PANEL_APP_DIR" 2>/dev/null && docker compose ps -q 2>/dev/null | head -n1)"
-  [[ -n "$cid" ]] || return 2
-  while IFS='|' read -r src dst; do
-    [[ -n "$src" ]] || continue
-    if [[ "$path" == "$src" || "$path" == "${src%/}/"* ]]; then
-      [[ "$src" == "$dst" ]] && return 0
-    fi
-  done < <(docker inspect -f '{{range .Mounts}}{{.Source}}|{{.Destination}}{{"\n"}}{{end}}' "$cid" 2>/dev/null)
+  while IFS= read -r cid; do
+    [[ -n "$cid" ]] || continue
+    any=1
+    while IFS='|' read -r src dst; do
+      [[ -n "$src" ]] || continue
+      if [[ "$path" == "$src" || "$path" == "${src%/}/"* ]]; then
+        [[ "${src%/}" == "${dst%/}" ]] && return 0
+      fi
+    done < <(docker inspect -f '{{range .Mounts}}{{.Source}}|{{.Destination}}{{"\n"}}{{end}}' "$cid" 2>/dev/null)
+  done < <(cd "$SSL_PANEL_APP_DIR" 2>/dev/null && docker compose ps -q 2>/dev/null)
+  (( any )) || return 2
   return 1
 }
 
 _ssl_panel_direct_tls() {
-  # Write UVICORN_SSL_* (official layout), restart, then require the panel to
-  # serve exactly this certificate — otherwise restore .env and restart again.
-  local env="$1" primary="$2" cert="$3" key="$4" rc=0 ep host="" port=""
-  _ssl_panel_sees_path "$cert" || rc=$?
-  if (( rc == 1 )); then
-    ui_error "Panel container cannot see ${cert} (no bind mount) — .env NOT changed"
-    ui_info "Mount ${SSL_PANEL_ROOT} into the panel container (the official compose does)"
-    return 1
+  # Panel serves TLS itself (uvicorn).
+  # SOURCE=env: files already sit at the user's UVICORN_SSL_* paths → only
+  #   UVICORN_SSL_CA_TYPE may change; the panel is verified either way.
+  # SOURCE=default: write UVICORN_SSL_* (official layout), re-create the
+  #   container, then require it to serve exactly this certificate — otherwise
+  #   restore .env and re-create again.
+  local env="$1" primary="$2" cert="$3" key="$4" rc=0 ep host="" port="" changed=0
+  local src="${SSL_PANEL_PATH_SOURCE:-default}"
+  if [[ "$src" != env ]]; then
+    _ssl_panel_sees_path "$cert" || rc=$?
+    if (( rc == 1 )); then
+      ui_error "Panel container cannot see ${cert} (no bind mount) — .env NOT changed"
+      ui_info "Mount ${SSL_PANEL_ROOT} into the panel container (the official compose does)"
+      return 1
+    fi
+    (( rc == 2 )) && ui_info "Could not inspect panel container mounts — continuing"
   fi
-  (( rc == 2 )) && ui_info "Could not inspect panel container mounts — continuing"
 
   safety_txn_begin "panel-env" "$env" || return 1
-  _ssl_env_upsert "$env" "UVICORN_SSL_CERTFILE" "$cert" spaced
-  _ssl_env_upsert "$env" "UVICORN_SSL_KEYFILE" "$key" spaced
-  _ssl_env_upsert "$env" "UVICORN_SSL_CA_TYPE" "public" spaced
-  # Direct TLS mode — UDS is for reverse-proxy setups
-  _ssl_env_comment_key "$env" "UVICORN_UDS"
-  ui_kv "UVICORN_SSL_CERTFILE" "$cert"
-  ui_kv "UVICORN_SSL_KEYFILE" "$key"
-  ui_info "UVICORN_PORT left unchanged (change it yourself if you want 443)"
-  _ssl_restart_compose "$SSL_PANEL_APP_DIR" "PasarGuard panel"
+  if [[ "$src" != env ]]; then
+    _ssl_env_upsert "$env" "UVICORN_SSL_CERTFILE" "$cert" spaced
+    _ssl_env_upsert "$env" "UVICORN_SSL_KEYFILE" "$key" spaced
+    # Direct TLS mode — UDS is for reverse-proxy setups
+    _ssl_env_comment_key "$env" "UVICORN_UDS"
+    changed=1
+  else
+    ui_success "Panel .env already points at these files — paths kept as you set them"
+  fi
+  if [[ "$(_ssl_env_get "$env" UVICORN_SSL_CA_TYPE 2>/dev/null || true)" != public ]]; then
+    _ssl_env_upsert "$env" "UVICORN_SSL_CA_TYPE" "public" spaced
+    changed=1
+  fi
+  ui_kv "UVICORN_SSL_CERTFILE" "$(_ssl_env_get "$env" UVICORN_SSL_CERTFILE 2>/dev/null || echo "$cert")"
+  ui_kv "UVICORN_SSL_KEYFILE" "$(_ssl_env_get "$env" UVICORN_SSL_KEYFILE 2>/dev/null || echo "$key")"
+  if (( changed )); then
+    ui_info "UVICORN_PORT left unchanged (change it yourself if you want 443)"
+    _ssl_restart_compose "$SSL_PANEL_APP_DIR" "PasarGuard panel" recreate
+  fi
 
   rc=0
   if ep="$(_ssl_panel_endpoint "$env")"; then
     read -r host port <<<"$ep"
     ui_info "Verifying the panel serves the new certificate on ${host}:${port}..."
-    _ssl_verify_served_cert "$host" "$port" "$primary" "$cert" || rc=$?
+    local want="${SSL_STATE_DIR}/live/fullchain.cer"
+    [[ -s "$want" ]] || want="$cert"
+    _ssl_verify_served_cert "$host" "$port" "$primary" "$want" || rc=$?
   else
     rc=2
   fi
@@ -1247,12 +1544,20 @@ _ssl_panel_direct_tls() {
       ui_warn "Could not verify the served certificate (no openssl / UDS) — check https://${primary}:${port:-8000}/"
       ;;
     *)
+      if [[ "$src" == env ]]; then
+        # The user's own paths stay; nothing of ours to undo except CA type
+        safety_txn_commit
+        ui_error "Panel does not serve the new certificate on ${host}:${port}"
+        ui_info "Check: cd ${SSL_PANEL_APP_DIR} && docker compose logs --tail 50"
+        return 1
+      fi
       ui_error "Panel did not serve the new certificate — restoring previous .env"
       safety_txn_rollback
-      _ssl_restart_compose "$SSL_PANEL_APP_DIR" "PasarGuard panel"
+      _ssl_restart_compose "$SSL_PANEL_APP_DIR" "PasarGuard panel" recreate
       return 1
       ;;
   esac
+  SSL_PANEL_PATH_SOURCE="env"
   ui_success "Panel .env updated: ${env}"
   return 0
 }
@@ -1262,24 +1567,29 @@ _ssl_print_env_guide() {
   local primary="$2"
   shift 2
   local -a domains=("$@")
-  local d
+  local d pc pk nc nk
+  pc="${SSL_PANEL_CERT_FILE:-${SSL_PANEL_CERT_DIR}/${primary}/fullchain.pem}"
+  pk="${SSL_PANEL_KEY_FILE:-${SSL_PANEL_CERT_DIR}/${primary}/privkey.pem}"
+  nc="${SSL_NODE_CERT_FILE:-${SSL_NODE_CERT_DIR}/ssl_cert.pem}"
+  nk="${SSL_NODE_KEY_FILE:-${SSL_NODE_CERT_DIR}/ssl_key.pem}"
 
   ui_box_start "Certificate paths"
   case "$role" in
     panel|both)
-      ui_kv "Panel cert" "${SSL_PANEL_CERT_DIR}/${primary}/fullchain.pem"
-      ui_kv "Panel key" "${SSL_PANEL_CERT_DIR}/${primary}/privkey.pem"
-      if [[ -f "${SSL_PANEL_APP_DIR}/.env" ]]; then
-        ui_success "Written into ${SSL_PANEL_APP_DIR}/.env (UVICORN_SSL_* only; port untouched)"
-      else
-        ui_info "If you install the panel later, re-run SSL → Show .env / path instructions"
-        printf '   UVICORN_SSL_CERTFILE = "%s/%s/fullchain.pem"\n' "$SSL_PANEL_CERT_DIR" "$primary"
-        printf '   UVICORN_SSL_KEYFILE = "%s/%s/privkey.pem"\n' "$SSL_PANEL_CERT_DIR" "$primary"
+      ui_kv "Panel cert" "$pc"
+      ui_kv "Panel key" "$pk"
+      if [[ "${SSL_PANEL_PATH_SOURCE:-}" == env ]] && [[ -f "${SSL_PANEL_APP_DIR}/.env" ]]; then
+        ui_success "Same paths as ${SSL_PANEL_APP_DIR}/.env (UVICORN_SSL_*; port untouched)"
+      elif ! _ssl_panel_behind_haproxy; then
+        ui_info "Panel .env not using them yet — SSL → Show .env / path instructions re-applies:"
+        printf '   UVICORN_SSL_CERTFILE = "%s"\n' "$pc"
+        printf '   UVICORN_SSL_KEYFILE = "%s"\n' "$pk"
         printf '   UVICORN_SSL_CA_TYPE = "public"\n'
       fi
-      if ((${#domains[@]} > 1)); then
+      if ((${#domains[@]} > 1)) && [[ "${SSL_PANEL_PATH_SOURCE:-default}" != env || "$pc" == "${SSL_PANEL_CERT_DIR}/"* ]]; then
         ui_info "SAN aliases also on disk:"
         for d in "${domains[@]}"; do
+          [[ "$d" == \*.* ]] && continue
           ui_kv "$d" "${SSL_PANEL_CERT_DIR}/${d}/fullchain.pem"
         done
       fi
@@ -1287,21 +1597,21 @@ _ssl_print_env_guide() {
   esac
   case "$role" in
     node|both)
-      ui_kv "Node cert" "${SSL_NODE_CERT_DIR}/ssl_cert.pem"
-      ui_kv "Node key" "${SSL_NODE_CERT_DIR}/ssl_key.pem"
-      if [[ -f /opt/pg-node/.env ]]; then
-        ui_success "Written into /opt/pg-node/.env (SSL_CERT_FILE / SSL_KEY_FILE)"
+      ui_kv "Node cert" "$nc"
+      ui_kv "Node key" "$nk"
+      if [[ -f "${SSL_NODE_APP_DIR}/.env" ]]; then
+        ui_success "Same paths as ${SSL_NODE_APP_DIR}/.env (SSL_CERT_FILE / SSL_KEY_FILE)"
       fi
-      ui_warn "Panel → Nodes pins this certificate: paste the NEW ${SSL_NODE_CERT_DIR}/ssl_cert.pem there,"
+      ui_warn "Panel → Nodes pins this certificate: paste the NEW ${nc} there,"
       ui_warn "and again after every renewal (SSL → Status shows when it changed)."
       ;;
   esac
   if _ssl_panel_behind_haproxy; then
-    ui_info "HAProxy panel mode active — panel stays on local HTTP; certs feed /etc/haproxy/certs/."
+    ui_info "HAProxy panel mode active — panel stays on local HTTP; certs feed ${SSL_HAPROXY_CERT_DIR}/."
   else
     ui_info "Note: if you later put HAProxy in front, switch panel to local HTTP (no UVICORN_SSL_*)."
   fi
-  ui_info "Auto-renew is ON — files redeploy automatically; .env TLS mode is preserved."
+  ui_info "Auto-renew is ON — files redeploy to the same paths automatically."
   ui_box_end
 }
 
@@ -1425,6 +1735,10 @@ ssl_issue_interactive() {
   done
   SSL_EMAIL="$email"
 
+  # Where the files go: the paths already in the PasarGuard .env, exactly
+  _ssl_resolve_targets "$role" "$SSL_PRIMARY"
+  _ssl_show_targets "$role"
+
   SSL_STAGING_FIRST=0
   if ui_confirm "Run a Let's Encrypt staging test first? (no rate limits, nothing installed)" "N"; then
     SSL_STAGING_FIRST=1
@@ -1506,40 +1820,38 @@ ssl_status() {
   fi
   ui_box_end
 
-  local f
   if [[ -n "$primary" ]]; then
     case "$role" in
       panel|both)
-        local -a status_doms=()
-        read -r -a status_doms <<<"${domain_list:-$primary}"
-        for f in "${status_doms[@]}"; do
-          local pc="${SSL_PANEL_CERT_DIR}/${f}/fullchain.pem"
-          [[ -f "$pc" ]] || pc="${SSL_PANEL_CERT_DIR}/${f}.cer"   # pre-0.7 layout
-          if [[ -f "$pc" ]]; then
-            ui_success "Panel cert OK: ${pc}"
-            if have_cmd openssl; then
-              openssl x509 -in "$pc" -noout -dates 2>/dev/null \
-                | while read -r line; do ui_kv "  $f" "$line"; done || true
-            fi
-          else
-            ui_warn "Missing panel cert: ${SSL_PANEL_CERT_DIR}/${f}/fullchain.pem"
+        local pc="${SSL_PANEL_CERT_FILE:-${SSL_PANEL_CERT_DIR}/${primary}/fullchain.pem}"
+        [[ -f "$pc" ]] || [[ ! -f "${SSL_PANEL_CERT_DIR}/${primary}.cer" ]] || pc="${SSL_PANEL_CERT_DIR}/${primary}.cer"   # pre-0.7 layout
+        if [[ -f "$pc" ]]; then
+          ui_success "Panel cert OK: ${pc}"
+          if have_cmd openssl; then
+            openssl x509 -in "$pc" -noout -dates 2>/dev/null \
+              | while read -r line; do ui_kv "  panel" "$line"; done || true
           fi
-        done
+        else
+          ui_warn "Missing panel cert: ${pc}"
+        fi
         ;;
     esac
     case "$role" in
       node|both)
-        if [[ -f "${SSL_NODE_CERT_DIR}/ssl_cert.pem" && -f "${SSL_NODE_CERT_DIR}/ssl_key.pem" ]]; then
-          ui_success "Node cert OK: ${SSL_NODE_CERT_DIR}/ssl_cert.pem"
+        local nc="${SSL_NODE_CERT_FILE:-${SSL_NODE_CERT_DIR}/ssl_cert.pem}"
+        local nk="${SSL_NODE_KEY_FILE:-${SSL_NODE_CERT_DIR}/ssl_key.pem}"
+        if [[ -f "$nc" && -f "$nk" ]]; then
+          ui_success "Node cert OK: ${nc}"
           if have_cmd openssl; then
-            openssl x509 -in "${SSL_NODE_CERT_DIR}/ssl_cert.pem" -noout -dates 2>/dev/null \
+            openssl x509 -in "$nc" -noout -dates 2>/dev/null \
               | while read -r line; do ui_kv "  node" "$line"; done || true
           fi
         else
-          ui_warn "Missing node certs under ${SSL_NODE_CERT_DIR}"
+          ui_warn "Missing node cert/key: ${nc} / ${nk}"
         fi
         ;;
     esac
+    _ssl_report_path_drift || true
   else
     ui_warn "No SSL setup saved yet. Use Issue / Setup first."
   fi
@@ -1554,6 +1866,21 @@ ssl_status() {
   else
     ui_warn "Auto-renew cron not found — run Issue / Setup again to repair"
   fi
+}
+
+_ssl_refresh_targets() {
+  # Re-read target paths from .env (the user may have edited it since the
+  # last issue), save them for cron renewals and rewrite all hooks.
+  local -a doms=()
+  read -r -a doms <<<"${SSL_DOMAINS:-$SSL_PRIMARY}"
+  _ssl_resolve_targets "${SSL_ROLE:-panel}" "$SSL_PRIMARY"
+  _ssl_save_config "${SSL_ROLE:-panel}" "$SSL_PRIMARY" "${doms[@]}"
+  case "${SSL_ROLE:-panel}" in
+    panel|both) ui_kv "Panel files" "${SSL_PANEL_CERT_FILE} + ${SSL_PANEL_KEY_FILE}" ;;
+  esac
+  case "${SSL_ROLE:-panel}" in
+    node|both) ui_kv "Node files" "${SSL_NODE_CERT_FILE} + ${SSL_NODE_KEY_FILE}" ;;
+  esac
 }
 
 ssl_renew_now() {
@@ -1571,8 +1898,7 @@ ssl_renew_now() {
     ui_error "acme.sh missing at ${SSL_ACME_BIN}"
     return 1
   fi
-  _ssl_write_deploy_hook
-  _ssl_write_acme_port_hooks
+  _ssl_refresh_targets
   rm -f "$SSL_POST_HOOK_FAILED"
   local -a ecc=()
   mapfile -t ecc < <(_ssl_ecc_args "$SSL_PRIMARY")
@@ -1656,8 +1982,7 @@ ssl_repair_autorenew() {
       return 1
     fi
   fi
-  _ssl_write_deploy_hook
-  _ssl_write_acme_port_hooks
+  _ssl_refresh_targets
   local fullchain="${SSL_STATE_DIR}/live/fullchain.cer"
   local keyfile="${SSL_STATE_DIR}/live/key.pem"
   mkdir -p "${SSL_STATE_DIR}/live"
@@ -1691,17 +2016,37 @@ ssl_repair_autorenew() {
   return 0
 }
 
+_ssl_report_path_drift() {
+  # Warn when .env now points somewhere else than where renewals deploy
+  local -a saved=("${SSL_PANEL_CERT_FILE:-}" "${SSL_PANEL_KEY_FILE:-}" "${SSL_NODE_CERT_FILE:-}" "${SSL_NODE_KEY_FILE:-}")
+  local src_p="${SSL_PANEL_PATH_SOURCE:-}" src_n="${SSL_NODE_PATH_SOURCE:-}" rc=0
+  (
+    _ssl_resolve_targets "${SSL_ROLE:-none}" "${SSL_PRIMARY:-}"
+    [[ "$src_p" == env && "$SSL_PANEL_PATH_SOURCE" == env ]] \
+      && [[ "$SSL_PANEL_CERT_FILE" != "${saved[0]}" || "$SSL_PANEL_KEY_FILE" != "${saved[1]}" ]] && exit 1
+    [[ "$src_n" == env && "$SSL_NODE_PATH_SOURCE" == env ]] \
+      && [[ "$SSL_NODE_CERT_FILE" != "${saved[2]}" || "$SSL_NODE_KEY_FILE" != "${saved[3]}" ]] && exit 1
+    exit 0
+  ) || rc=1
+  if (( rc )); then
+    ui_warn "Certificate paths in .env changed since the last deploy"
+    ui_info "SSL → Renew now (or Repair auto-renew) re-reads .env and deploys to the new paths"
+  fi
+  return "$rc"
+}
+
 _ssl_report_node_cert_change() {
   local m="${SSL_STATE_DIR}/node-cert-changed"
   [[ -f "$m" ]] || return 0
-  ui_warn "Node certificate changed on $(cat "$m") — paste ${SSL_NODE_CERT_DIR}/ssl_cert.pem into Panel → Nodes"
+  ui_warn "Node certificate changed on $(cat "$m") — paste ${SSL_NODE_CERT_FILE:-${SSL_NODE_CERT_DIR}/ssl_cert.pem} into Panel → Nodes"
   ui_info "SSL → Node certificate: show it, mark as pasted, or restore the original"
   return 1
 }
 
 ssl_node_cert_menu() {
-  local choice cur="${SSL_NODE_CERT_DIR}/ssl_cert.pem"
+  local choice cur
   _ssl_load_config
+  cur="${SSL_NODE_CERT_FILE:-${SSL_NODE_CERT_DIR}/ssl_cert.pem}"
   while true; do
     ui_clear
     ui_banner
@@ -1733,7 +2078,7 @@ ssl_node_cert_menu() {
 }
 
 ssl_node_restore_original() {
-  local cur="${SSL_NODE_CERT_DIR}/ssl_cert.pem" key="${SSL_NODE_CERT_DIR}/ssl_key.pem"
+  local cur="${SSL_NODE_CERT_FILE:-${SSL_NODE_CERT_DIR}/ssl_cert.pem}" key="${SSL_NODE_KEY_FILE:-${SSL_NODE_CERT_DIR}/ssl_key.pem}"
   if [[ ! -f "${cur}.pre-pgclocktb" || ! -f "${key}.pre-pgclocktb" ]]; then
     ui_warn "No original node certificate was saved (PGClockTB never replaced it)."
     return 0
@@ -1749,7 +2094,7 @@ ssl_node_restore_original() {
   if [[ -n "${SSL_PRIMARY:-}" ]]; then
     _ssl_save_config "$new_role" "$SSL_PRIMARY" "${doms[@]}"
   fi
-  _ssl_restart_compose /opt/pg-node "PasarGuard node"
+  _ssl_restart_compose "$SSL_NODE_APP_DIR" "PasarGuard node"
   date -u +%Y-%m-%dT%H:%M:%SZ >"${SSL_STATE_DIR}/node-cert-changed"
   ui_success "Original node certificate restored (deploy role now: ${new_role})"
   ui_warn "If the panel had the replaced certificate, paste the original back into Panel → Nodes."

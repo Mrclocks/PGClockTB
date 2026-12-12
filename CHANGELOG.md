@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.0.2 — 2026-12-12
+
+### Fixed — SSL
+- **Certificate files now go exactly where PasarGuard looks for them**: the
+  paths are read from the panel `.env` (`UVICORN_SSL_CERTFILE` /
+  `UVICORN_SSL_KEYFILE`) and the node `.env` or compose (`SSL_CERT_FILE` /
+  `SSL_KEY_FILE`), mapped through the compose bind mounts, and the files are
+  written there under exactly those names — at issue and at every renewal.
+  Before, they always went to the default layout and `.env` was overwritten
+  (or, after a failed check, restored to paths that never got the new files)
+- `.env` changes now **re-create** the containers: `docker compose restart`
+  kept the old environment, so new `UVICORN_SSL_*` / `SSL_*` values never
+  loaded and the verified switch rolled back
+- acme.sh install with an e-mail address failed (`sh installer -s email=…`
+  passed the arguments wrongly); acme.sh is now installed from GitHub directly
+  (also where `get.acme.sh` is filtered) and cron is enabled
+- Mount check looked only at the first compose container (often the
+  database) and wrongly refused the panel
+- Domains with an AAAA record failed HTTP-01 (standalone listened on IPv4
+  only) — `--listen-v6` is added when the host has IPv6
+- Hooks baked the default state dir into cron renewals; they now carry the
+  real one and a full PATH
+- A failing reload inside `acme.sh --install-cert` no longer aborts the
+  deploy; CNAME targets in `dig` output are no longer read as IP addresses;
+  a clear DNS mismatch asks before spending a Let's Encrypt attempt
+
+### Fixed — DNS
+- DNS was not really changed on most servers: per-interface DNS from
+  DHCP/netplan kept being used, and the runtime override ran *before*
+  `systemd-resolved` was restarted (so the restart dropped it). Now the
+  interface DNS is replaced too (networkd `.network.d` drop-in on netplan
+  hosts, or the NetworkManager connection incl. IPv6), and the override comes
+  after the restart
+- resolvconf hosts (Debian) got a systemd-resolved file nobody reads — now
+  `resolv.conf.d/head` + `resolvconf -u`
+- `dhclient` (Debian ifupdown) rewrote `resolv.conf` at the next lease
+  renewal — a `supersede domain-name-servers` keeps the chosen servers
+- A plain-file `resolv.conf` next to systemd-resolved is updated as well
+- The new server is tested before anything changes (a SERVFAIL no longer
+  counts as working); afterwards the system resolver must work and must use
+  it, else every touched file is restored. Timed rollback and Undo restore
+  the same full set of files
+
 ## 1.0.1 — 2026-12-05
 
 ### Fixed

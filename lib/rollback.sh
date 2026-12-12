@@ -121,8 +121,15 @@ case "${kind}" in
     fi
     ;;
   dns)
-    rm -f /etc/systemd/resolved.conf.d/99-securebox-dns.conf 2>/dev/null || true
-    systemctl restart systemd-resolved 2>/dev/null || true
+    # Full restore of everything the DNS change touched (resolved / networkd
+    # drop-in / NetworkManager / resolv.conf / dhclient / resolvconf)
+    restore=\$(cat "${state_dir}/dns-restore-script" 2>/dev/null || true)
+    if [[ -n "\$restore" && -f "\$restore" ]]; then
+      bash "\$restore" || true
+    else
+      rm -f /etc/systemd/resolved.conf.d/99-securebox-dns.conf 2>/dev/null || true
+      systemctl restart systemd-resolved 2>/dev/null || true
+    fi
     ;;
   mtu)
     iface=\$(cat "${state_dir}/mtu_iface" 2>/dev/null || true)

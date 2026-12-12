@@ -244,6 +244,12 @@ _restore_reload_services() {
   if systemctl is-active --quiet NetworkManager 2>/dev/null; then
     systemctl reload NetworkManager >/dev/null 2>&1 || true
   fi
+  if have_cmd resolvconf; then
+    resolvconf -u >/dev/null 2>&1 || true
+  fi
+  if have_cmd resolvectl; then
+    resolvectl flush-caches >/dev/null 2>&1 || true
+  fi
 
   # SSH — only reload if config validates
   mkdir -p /run/sshd 2>/dev/null || true

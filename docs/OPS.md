@@ -11,18 +11,29 @@ Short English reference for the categorized PGClockTB menus.
 
 ## SSL Certificates
 
+**Where the files go — read from your PasarGuard `.env`.** The certificate is
+written exactly to the paths the panel / node already use, under exactly those
+file names:
+
+| Role | Read from | Default when `.env` has no path |
+|------|-----------|---------------------------------|
+| Panel | `/opt/pasarguard/.env` → `UVICORN_SSL_CERTFILE`, `UVICORN_SSL_KEYFILE` | `/var/lib/pasarguard/certs/<domain>/fullchain.pem` + `privkey.pem` |
+| Node | `/opt/pg-node/.env` (or compose `environment:`) → `SSL_CERT_FILE`, `SSL_KEY_FILE` | `/var/lib/pg-node/certs/ssl_cert.pem` + `ssl_key.pem` |
+
+The paths in `.env` are container paths; they are mapped to host paths through
+the compose bind mounts (`docker inspect`, else the `volumes:` of the compose
+file). Issue / Setup shows the resolved targets before anything is requested;
+Renew now and Repair re-read `.env`, so editing the paths later is picked up,
+and Status warns when `.env` changed since the last deploy. Existing files keep
+their owner; keys are `600`. Same path for cert and key ⇒ one combined PEM.
+
 | Item | Path |
 |------|------|
-| Panel cert | `/var/lib/pasarguard/certs/<domain>/fullchain.pem` |
-| Panel key | `/var/lib/pasarguard/certs/<domain>/privkey.pem` |
-| Node cert | `/var/lib/pg-node/certs/ssl_cert.pem` |
-| Node key | `/var/lib/pg-node/certs/ssl_key.pem` |
 | Live copy | `/var/lib/pgclocktb/ssl/live/` |
 | HAProxy PEM | `/etc/haproxy/certs/<domain>.pem` |
 
-Paths follow the official PasarGuard installer (`/var/lib/pasarguard` is
-bind-mounted into the panel container). Files from older ToolBox versions
-(`<domain>.cer`) keep being refreshed only if they already exist.
+Files from older ToolBox versions (`<domain>.cer`) keep being refreshed only if
+they already exist.
 
 Menu:
 
@@ -55,15 +66,22 @@ typed `YES`, the original node certificate is kept as
 `ssl_cert.pem.pre-pgclocktb`, every change raises an alert in Status, and
 **Node certificate → Restore** puts the original back and stops node deployment.
 
-**Panel `.env` is applied as a transaction** — PGClockTB checks that the panel
-container mounts the certificate path, writes `UVICORN_SSL_CERTFILE`,
-`UVICORN_SSL_KEYFILE` and `UVICORN_SSL_CA_TYPE = "public"`, restarts, and then
-requires the panel to serve exactly the new certificate (`openssl s_client`
-fingerprint). If it does not, the previous `.env` is restored and the panel is
-restarted again.
+**Panel `.env` is applied as a transaction** — when `.env` already has paths
+they are kept untouched (only `UVICORN_SSL_CA_TYPE = "public"` is ensured).
+Otherwise PGClockTB checks that a panel container mounts the certificate path,
+writes `UVICORN_SSL_CERTFILE` / `UVICORN_SSL_KEYFILE`, **re-creates** the
+container (`docker compose up -d --force-recreate` — a plain `restart` keeps the
+old environment and would never load the new paths), and then requires the
+panel to serve exactly the new certificate (`openssl s_client` fingerprint). If
+it does not, the previous `.env` is restored and the panel re-created again.
+Certificate-only changes (renewals) use a plain restart.
 
-Preflight checks DNS (soft: all A/AAAA answers vs. every local address; behind
-NAT it says "cannot verify" instead of warning) and port **80**. If
+Preflight checks DNS (all A/AAAA answers vs. every local address; behind NAT
+it says "cannot verify"; a clear mismatch asks before spending a Let's Encrypt
+attempt) and port **80**. With an AAAA record the standalone server also
+listens on IPv6 (`--listen-v6`) — Let's Encrypt validates over IPv6 first.
+acme.sh is installed from GitHub directly (works where `get.acme.sh` is
+filtered) with Let's Encrypt as default CA. If
 HAProxy/nginx/caddy hold `:80`, ACME **pre/post hooks** stop them briefly for
 HTTP-01 (including cron renew), then restore. If the post-hook cannot restart a
 service it retries, logs to syslog (`pgclocktb-acme`), and leaves
@@ -76,14 +94,15 @@ Restarts are skipped when the certificate did not change since the last deploy.
 State files (`ssl/config.env`, `proxy/config.env`) are plain `KEY=value` and are
 **parsed, never sourced** — nothing in them is executed.
 
-After **Issue / Setup**, PGClockTB **automatically** writes paths into:
+After **Issue / Setup**, only when `.env` had **no** certificate path,
+PGClockTB writes the default paths into:
 
 - Panel: `/opt/pasarguard/.env` → `UVICORN_SSL_CERTFILE`, `UVICORN_SSL_KEYFILE`,
   `UVICORN_SSL_CA_TYPE` (`UVICORN_PORT` is never changed; `UVICORN_UDS` is
   commented for direct TLS)
 - Node: `/opt/pg-node/.env` (+ compose `SSL_CERT_FILE` / `SSL_KEY_FILE` when present)
 
-Then it restarts the matching docker compose stack when possible.
+and re-creates the matching docker compose stack so the new values load.
 
 Behind HAProxy later: remove `UVICORN_SSL_*` and listen on `127.0.0.1:8000`
 (Reverse Proxy setup does this automatically). Renew does **not** re-enable
@@ -148,7 +167,15 @@ Every change follows **Preflight → Snapshot → Apply → Verify → Rollback*
 - **Verify with real traffic** — MTU changes are checked with an HTTPS fetch
   (DNS + TCP + TLS, i.e. large packets) before and after; if it worked before
   and fails after, the live MTU, the `.link` file and NetworkManager are
-  reverted immediately. DNS already validates with `dig` and restores.
+  reverted immediately. DNS tests the new server *before* changing anything,
+  then requires the system resolver to work and to really use it; otherwise
+  every touched file is restored.
+- **DNS on every Ubuntu / Debian layout** — systemd-resolved (global drop-in +
+  the interface's own DNS replaced: networkd `.network.d` drop-in for netplan
+  hosts, or the NetworkManager connection), NetworkManager, resolvconf
+  (`resolv.conf.d/head`), plain `resolv.conf`; `dhclient.conf` gets a
+  `supersede` so DHCP renewals do not bring the old servers back. Timed
+  rollback and Undo restore all of it.
 - **IPv6-only hosts** — disabling IPv6 is refused when there is no IPv4 default route.
 - **Risk levels** — 🟢 low: update, timesync, BBR, logs, unattended ·
   🟡 mid: DNS, MTU, IPv6, services, Fail2Ban · 🔴 high: SSH, UFW, abuse block.
